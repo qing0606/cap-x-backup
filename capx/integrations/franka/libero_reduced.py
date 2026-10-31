@@ -24,7 +24,6 @@ from capx.integrations.franka.common import (
     solve_ik_with_convergence,
 )
 from capx.integrations.vision.graspnet import init_contact_graspnet, init_contact_graspnet_point_clouds
-from capx.integrations.vision.molmo import init_molmo
 from capx.integrations.vision.sam3 import init_sam3, init_sam3_point_prompt
 from capx.integrations.motion.pyroki import init_pyroki
 
@@ -61,9 +60,6 @@ class FrankaLiberoApiReduced(ApiBase):
         self.sam3_seg_fn = init_sam3()
         self.sam3_point_prompt_fn = init_sam3_point_prompt()
 
-        # else:
-        self.molmo_point_fn = init_molmo()
-            # self.sam2_point_prompt_fn = init_sam2_point_prompt()
         self.grasp_net_plan_fn = init_contact_graspnet()
         self.grasp_net_plan_point_clouds_fn = init_contact_graspnet_point_clouds()
         self.ik_solve_fn = init_pyroki()
@@ -84,19 +80,12 @@ class FrankaLiberoApiReduced(ApiBase):
     def functions(self) -> dict[str, Any]:
         fns = {}
         fns["get_observation"] = self.get_observation
-        fns["segment_sam3_text_prompt"] = self.segment_sam3_text_prompt
         fns["segment_sam3_point_prompt"] = self.segment_sam3_point_prompt
-        fns["point_prompt_molmo"] = self.point_prompt_molmo
         fns["plan_grasp"] = self.plan_grasp
-        fns["plan_grasp_from_point_clouds"] = self.plan_grasp_from_point_clouds
-        fns["get_oriented_bounding_box_from_3d_points"] = (
-            self.get_oriented_bounding_box_from_3d_points
-        )
         fns["solve_ik"] = self.solve_ik
         fns["move_to_joints"] = self.move_to_joints
         fns["open_gripper"] = self.open_gripper
         fns["close_gripper"] = self.close_gripper
-        fns["goto_pose"] = self.goto_pose
 
         fns["goto_home_joint_position"] = self.goto_home_joint_position
         fns["subsample_point_cloud"] = self.subsample_point_cloud
@@ -194,26 +183,6 @@ class FrankaLiberoApiReduced(ApiBase):
             return []
         return results
 
-    # --------------------------------------------------------------------- #
-    # Molmo point prompt
-    # --------------------------------------------------------------------- #
-    def point_prompt_molmo(
-        self,
-        image: np.ndarray,
-        text_prompt: str,
-    ) -> dict[str, tuple[int | None, int | None]]:
-        """Use Molmo to point to a coordinate in the image based on a text prompt.
-
-        Args:
-            image: np.ndarray: The RGB image to process. Shape: (H, W, 3), dtype uint8.
-            text_prompt: str: The text prompt to point to.
-
-        Returns:
-            dict[str, tuple[int | None, int | None]]: Pixel coordinates for each
-            object query; (None, None) if parsing failed.
-        """
-        return self.molmo_point_fn(Image.fromarray(image), objects=[text_prompt])
-
     def get_oriented_bounding_box_from_3d_points(self, points: np.ndarray) -> dict[str, Any]:
         """Get the oriented bounding box from 3D points.
 
@@ -241,6 +210,7 @@ class FrankaLiberoApiReduced(ApiBase):
         depth: np.ndarray,
         intrinsics: np.ndarray,
         segmentation: np.ndarray,
+        z_range: tuple[float, float] = (0.05, 5.0),
     ) -> tuple[np.ndarray, np.ndarray]:
         """Plan grasp candidates using Contact-GraspNet for a single instance.
 
@@ -260,6 +230,10 @@ class FrankaLiberoApiReduced(ApiBase):
                 Instance segmentation map where each integer > 0 corresponds to a
                 unique object instance ID.
                 Shape: (H, W) or (H, W, 1), dtype int32/int64.
+            z_range:
+                Camera-depth range in metres retained for grasp
+                planning. The LIBERO default is ``(0.05, 5.0)``; narrow it only
+                when the relevant object distance is known.
 
         Returns:
             grasp_poses:
@@ -292,11 +266,36 @@ class FrankaLiberoApiReduced(ApiBase):
         if segmentation.ndim == 3 and segmentation.shape[-1] == 1:
             segmentation = segmentation[:, :, 0]
 
+        z_min, z_max = map(float, z_range)
+        if not z_min < z_max:
+            raise ValueError(f"z_range must satisfy min < max, got {z_range}")
+
+        finite_depth = np.isfinite(depth)
+        valid_depth = finite_depth & (depth > z_min) & (depth < z_max)
+        if not np.any(valid_depth):
+            finite_values = depth[finite_depth]
+            observed_range = (
+                "no finite depth values"
+                if finite_values.size == 0
+                else f"observed depth range [{finite_values.min():.3f}, {finite_values.max():.3f}] m"
+            )
+            raise ValueError(
+                "No scene depth lies inside plan_grasp z_range "
+                f"[{z_min:.3f}, {z_max:.3f}] m ({observed_range})."
+            )
+
+        if not np.any(valid_depth & (segmentation > 0)):
+            raise ValueError(
+                "The segmentation mask contains no pixels with valid depth inside "
+                f"plan_grasp z_range [{z_min:.3f}, {z_max:.3f}] m."
+            )
+
         grasp_sample, grasp_scores, _ = self.grasp_net_plan_fn(
             depth,
             intrinsics,
             segmentation,
             1,
+            z_range=[z_min, z_max],
         )
 
         assert len(grasp_sample) > 0, "No grasp candidates found"

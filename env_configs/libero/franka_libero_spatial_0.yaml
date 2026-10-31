@@ -54,6 +54,7 @@ api_servers:
     device: cuda
     port: 8114
     host: 127.0.0.1
+    checkpoint_path: /home/fankeqing/models/sam3/sam3.pt
 
 record_video: true
 output_dir: ./outputs/franka_libero_spatial_0

@@ -55,7 +55,7 @@ if [[ "${ALGO}" == "grpo" ]]; then
   USE_KL_LOSS=true
 fi
 
-export MUJOCO_GL=osmesa
+export MUJOCO_GL=${MUJOCO_GL:-osmesa}
 # export MUJOCO_EGL_DEVICE_ID=0 # is this slowing down?
 python -m verl.trainer.main_ppo \
   algorithm.adv_estimator=${ALGO} \

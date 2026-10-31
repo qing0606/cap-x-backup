@@ -94,6 +94,9 @@ class LaunchArgs:
     total_trials: int | None = None
     """Total number of trials to run. Overrides the value in the YAML config."""
 
+    seed: int | None = None
+    """First environment seed / trial id. Runs ``total_trials`` consecutive seeds."""
+
     num_workers: int | None = None
     """Number of parallel worker processes to use. Overrides the value in the YAML config."""
 
@@ -102,6 +105,9 @@ class LaunchArgs:
 
     output_dir: str | None = None
     """Directory to save trial outputs (code, logs, videos)."""
+
+    output_tag: str | None = None
+    """Short model label appended to output_dir instead of embedding the full model path."""
 
     debug: bool | None = False
     """Enable debug logging (prints full model responses)."""
@@ -192,6 +198,10 @@ def _run_web_ui(args: LaunchArgs, config: dict[str, Any]) -> None:
     port = int(config.get("web_ui_port", 8200))
     app = create_app()
     app.state.default_config_path = args.config_path
+    # Propagate CLI LLM defaults into the interactive UI.  Without these,
+    # the frontend always starts with its hard-coded Gemini/OpenRouter values.
+    app.state.default_model = args.model
+    app.state.default_server_url = args.server_url
     print(f"\n  CaP-X Interactive Web UI: http://localhost:{port}\n")
     uvicorn.run(app, host="0.0.0.0", port=port)
 

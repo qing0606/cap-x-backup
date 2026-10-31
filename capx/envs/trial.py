@@ -69,6 +69,33 @@ def _annotate_code_blocks(
     return "\n\n".join(annotated)
 
 
+def _save_model_code_round(
+    config: dict[str, Any],
+    trial: int,
+    round_idx: int,
+    decision: str,
+    code_blocks: list[str],
+) -> None:
+    """Persist one model generation without overwriting later regenerations."""
+    output_dir = config.get("output_dir")
+    if not output_dir:
+        return
+
+    round_dir = os.path.join(output_dir, "model_code_by_round", f"trial_{trial:02d}")
+    os.makedirs(round_dir, exist_ok=True)
+    path = os.path.join(round_dir, f"round_{round_idx:02d}_{decision}.py")
+    parts = [
+        f"# Model generation round {round_idx} ({decision}).",
+        "# Each section below is one code block returned in this response.",
+    ]
+    for block_idx, block in enumerate(code_blocks):
+        parts.extend((f"\n# --- Returned code block {block_idx} ---", block))
+    if not code_blocks:
+        parts.append("# No Python code block was returned.")
+    with open(path, "w") as f:
+        f.write("\n".join(parts) + "\n")
+
+
 def _build_log_lines(
     final_code: str,
     info_step: dict[str, Any],
@@ -150,6 +177,57 @@ def _save_trial_video(
     elif isinstance(frames, dict):
         for key, frame in frames.items():
             _write_video(frame, base_dir, suffix=f"{suffix}_{key}")
+
+
+def _save_turn_snapshot(
+    env: CodeExecutionEnvBase,
+    config: dict[str, Any],
+    trial: int,
+    info_step: dict[str, Any],
+    reward: float,
+    turn_index: int,
+    frame_start: int,
+    frame_end: int,
+) -> None:
+    """Persist a completed turn without clearing the trial-wide frame buffer.
+
+    The final combined video is still produced at trial completion.  This
+    snapshot exists so an ongoing multi-turn run exposes its latest execution
+    before the next remote-model response finishes.
+    """
+    if not config["record_video"] or not config["output_dir"]:
+        return
+
+    base_dir = _trial_video_dir(config, trial, info_step, reward)
+    suffix = f"turn_{turn_index:02d}"
+
+    if hasattr(env, "get_video_frames_range"):
+        frames = env.get_video_frames_range(frame_start, frame_end)
+        if frames:
+            _write_video(frames, base_dir, suffix=suffix)
+
+    if config.get("use_wrist_camera") and hasattr(env, "get_wrist_video_frames_range"):
+        wrist_frames = env.get_wrist_video_frames_range(frame_start, frame_end)
+        if wrist_frames:
+            _write_video(wrist_frames, base_dir, suffix=f"{suffix}_wrist")
+
+    # A still image makes the state available immediately even for a very short
+    # code block that did not accumulate enough frames for a useful video.
+    try:
+        state_img = env.render()
+        if state_img is not None:
+            os.makedirs(base_dir, exist_ok=True)
+            Image.fromarray(np.asarray(state_img)).save(
+                os.path.join(base_dir, f"state_turn_{turn_index:02d}.png")
+            )
+        if config.get("use_wrist_camera") and hasattr(env, "render_wrist"):
+            wrist_img = env.render_wrist()
+            if wrist_img is not None:
+                Image.fromarray(np.asarray(wrist_img)).save(
+                    os.path.join(base_dir, f"state_turn_{turn_index:02d}_wrist.png")
+                )
+    except Exception as exc:  # Diagnostics must not interrupt a trial.
+        print(f"Warning: could not save turn {turn_index} state snapshot: {exc}")
 
 
 def _save_turn_and_combined_videos(
@@ -672,6 +750,12 @@ def _run_single_trial(
     stderr_history: list[str] = []
     num_regenerations = 0
     num_finishes = 0
+    # Includes the initial response. A value of 3 means: initial code plus at
+    # most two feedback-driven model responses.
+    max_model_generations = int(config.get("max_model_generations", MULTITURN_LIMIT + 1))
+    if max_model_generations < 1:
+        raise ValueError("max_model_generations must be at least 1")
+    num_model_generations = 0
     info_step: dict[str, Any] = {"sandbox_rc": -1, "stdout": "", "stderr": ""}
     reward = 0.0
     terminated = truncated = False
@@ -726,6 +810,7 @@ def _run_single_trial(
         ensemble_data = None
     else:
         raw_code, reasoning, ensemble_data = _query_initial_code(args, config, obs)
+    num_model_generations = 1
 
     # Initialize partial artifacts for timeout recovery
     if partial_artifacts is not None:
@@ -757,6 +842,7 @@ def _run_single_trial(
         "initial_prompt": copy.deepcopy(obs["full_prompt"]),
         "reasoning": reasoning if reasoning is not None else "",
     })
+    _save_model_code_round(config, trial, 0, "initial", initial_blocks)
 
     with open(os.path.join(config["output_dir"], "all_responses.json"), "w") as f:
         json.dump(all_responses, f)
@@ -798,12 +884,30 @@ def _run_single_trial(
                 "truncated": truncated,
             })
 
+        if recording_frames:
+            _save_turn_snapshot(
+                env,
+                config,
+                trial,
+                info_step,
+                reward,
+                code_block_idx - 1,
+                frame_start,
+                frame_end,
+            )
+
         obs = obs_next
 
         # Multi-turn decision
         if multi_turn_prompt:
             if "terminated episode" in info_step["stderr"]:
                 truncated = True
+                break
+            if num_model_generations >= max_model_generations:
+                print(
+                    "Reached max_model_generations="
+                    f"{max_model_generations}; ending this episode."
+                )
                 break
 
             # Get turn frames for video differencing
@@ -825,6 +929,7 @@ def _run_single_trial(
                 wrist_turn_frames=wrist_turn_frames,
                 wrist_base64_history=wrist_base64_history,
             )
+            num_model_generations += 1
 
             if mt_ensemble is not None:
                 mt_ensemble["regeneration"] = num_regenerations + 1
@@ -840,6 +945,9 @@ def _run_single_trial(
                     "decision": "regenerate",
                     "reasoning": mt_reasoning if mt_reasoning is not None else "",
                 })
+                _save_model_code_round(
+                    config, trial, num_regenerations + 1, "regenerate", new_blocks
+                )
                 del code_blocks[code_block_idx:]
                 del code_block_metadata[code_block_idx:]
                 code_blocks.extend(new_blocks)

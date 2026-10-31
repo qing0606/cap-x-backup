@@ -5,6 +5,8 @@ __pycache__/
 *.egg-info/
 .Python
 .venv/
+.venv-rl/
+.venv-libero/
 venv/
 env/
 .env
@@ -47,3 +49,6 @@ wandb/
 *.ico
 *.webp
 check.md
+
+/.cuda-12.8
+/logs

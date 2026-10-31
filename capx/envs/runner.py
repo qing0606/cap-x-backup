@@ -108,9 +108,16 @@ def _setup_output_dir(args, config: dict[str, Any]) -> None:
     if args.use_oracle_code:
         args.model = "oracle"
     if config["output_dir"]:
-        parts = config["output_dir"].split("/")
-        parts.insert(-1, str(args.model).replace("/", "_"))
-        new_out_dir = "/".join(parts)
+        if getattr(args, "output_tag", None):
+            # Evaluation wrappers can provide a compact, human-readable label
+            # instead of turning an absolute model path into a directory name.
+            label = str(args.output_tag).replace("/", "_")
+            new_out_dir = str(Path(config["output_dir"]) / label)
+        else:
+            # Preserve the historical layout for existing commands.
+            parts = config["output_dir"].split("/")
+            parts.insert(-1, str(args.model).replace("/", "_"))
+            new_out_dir = "/".join(parts)
         Path(new_out_dir).mkdir(parents=True, exist_ok=True)
         config["output_dir"] = new_out_dir
 
@@ -139,8 +146,12 @@ def _run_headless_trials(
     _setup_output_dir(args, config)
 
     # Determine which trials to run (supports resume)
-    trial_ids = list(range(1, config["total_trials"] + 1))
-    if config.get("resume_idx") is not None:
+    if config.get("seed") is not None:
+        seed = int(config["seed"])
+        trial_ids = list(range(seed, seed + config["total_trials"]))
+    else:
+        trial_ids = list(range(1, config["total_trials"] + 1))
+    if config.get("seed") is None and config.get("resume_idx") is not None:
         trial_ids = list(range(config["resume_idx"], config["total_trials"] + 1))
 
     # Execute trials

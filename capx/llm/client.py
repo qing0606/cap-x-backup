@@ -41,6 +41,9 @@ VLM_MODELS = [
     "deepseek/deepseek-r1-0528",
     "deepseek/deepseek-r1",
     "qwen/qwen3.5-122b-a10b",
+    # QwenCloud's Qwen3.8 Max accepts image_url content through its
+    # OpenAI-compatible endpoint, so allow CaP-X visual feedback for it.
+    "qwen3.8-max",
     "moonshotai/kimi-k2",
 ]
 CLAUDE_MODELS = ["anthropic/claude-opus-4-5", "anthropic/claude-haiku-4-5"]
@@ -64,6 +67,25 @@ OPENROUTER_MODELS = [
     "openrouter/qwen/qwen3-235b-a22b",
 ]
 OPENROUTER_SERVER_URL = "http://localhost:8110/chat/completions"
+
+
+def _model_request_timeout_seconds() -> float:
+    """Return the HTTP read timeout used for one model request.
+
+    Some remote reasoning/VLM endpoints take longer than the historical
+    200-second limit to produce a first response.  Keep this independently
+    configurable from the overall trial timeout so callers can accommodate
+    such endpoints without changing source code.
+    """
+    raw_timeout = os.getenv("CAPX_MODEL_REQUEST_TIMEOUT_SECONDS", "600")
+    try:
+        return max(1.0, float(raw_timeout))
+    except ValueError:
+        print(
+            "WARNING: invalid CAPX_MODEL_REQUEST_TIMEOUT_SECONDS="
+            f"{raw_timeout!r}; using 600 seconds"
+        )
+        return 600.0
 
 # ---------------------------------------------------------------------------
 # Ensemble configuration
@@ -244,8 +266,9 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
     start_time = time.time()
 
     # keep calling until it works
+    request_timeout = _model_request_timeout_seconds()
     response = requests.post(
-        server_url, headers=headers, data=json.dumps(payload), timeout=200
+        server_url, headers=headers, data=json.dumps(payload), timeout=request_timeout
     )
     retry = 1
     while response.status_code in [404, 500, 502, 503, 504]:
@@ -253,7 +276,7 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
         print(f"Retry {retry}. Model query failed with status code {response.status_code}. Error: {response.text}. Retrying in {sleep_time} seconds...")
         time.sleep(sleep_time)
         response = requests.post(
-            server_url, headers=headers, data=json.dumps(payload), timeout=200
+            server_url, headers=headers, data=json.dumps(payload), timeout=request_timeout
         )
         retry += 1
 
@@ -337,7 +360,7 @@ def query_model_streaming(
         args.server_url,
         headers=headers,
         data=json.dumps(payload),
-        timeout=200,
+        timeout=_model_request_timeout_seconds(),
         stream=True,
     ) as response:
         response.raise_for_status()

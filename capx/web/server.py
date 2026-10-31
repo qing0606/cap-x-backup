@@ -99,6 +99,8 @@ def create_app() -> FastAPI:
         return {
             "config_path": default_path,
             "auto_start": default_path is not None,
+            "model": getattr(app.state, "default_model", None),
+            "server_url": getattr(app.state, "default_server_url", None),
         }
 
     @app.get("/api/configs", response_model=ConfigListResponse)
@@ -143,6 +145,7 @@ def create_app() -> FastAPI:
                 visual_differencing_model_server_url: str | None = "http://127.0.0.1:8110/chat/completions"
                 visual_differencing_model_api_key: str | None = None
                 total_trials: int | None = None
+                seed: int | None = None
                 num_workers: int | None = None
                 record_video: bool | None = None
                 output_dir: str | None = None
@@ -206,6 +209,7 @@ def create_app() -> FastAPI:
                 visual_differencing_model_server_url: str | None = None
                 visual_differencing_model_api_key: str | None = None
                 total_trials: int | None = 1
+                seed: int | None = None
                 num_workers: int | None = 1
                 record_video: bool | None = None
                 output_dir: str | None = None

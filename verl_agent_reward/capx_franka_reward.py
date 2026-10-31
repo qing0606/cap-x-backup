@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import os
-# Ensure headless MuJoCo rendering in Ray workers
-os.environ.setdefault("MUJOCO_GL", "osmesa")
+
+# Ray's asynchronous reward processes are CPU workers, so Ray exposes them with
+# CUDA_VISIBLE_DEVICES="".  Robosuite's EGL backend interprets that empty value
+# as a GPU index and fails before evaluating the generated program.  Force only
+# these reward processes to use CPU headless rendering; model training and vLLM
+# remain on the GPUs selected by the launcher.
+os.environ["MUJOCO_GL"] = "osmesa"
 
 import signal
 import time

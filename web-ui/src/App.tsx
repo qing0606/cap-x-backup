@@ -60,6 +60,12 @@ function App() {
         const configPath = data.config_path || FALLBACK_CONFIG;
         const shouldAutoStart = data.auto_start === true;
 
+        // Keep the Web UI aligned with --model and --server-url passed to
+        // launch.py.  These are particularly important for direct-provider
+        // proxies, whose model IDs do not use OpenRouter provider prefixes.
+        if (data.model) setModel(data.model);
+        if (data.server_url) setServerUrl(data.server_url);
+
         const loaded = await trial.loadConfig(configPath);
 
         if (shouldAutoStart && loaded) {
@@ -86,7 +92,7 @@ function App() {
         execution_timeout: executionTimeout,
       });
     }
-  }, [trial.configPath, trial.state, hasCheckedSession]);
+  }, [trial.configPath, trial.state, hasCheckedSession, model, serverUrl]);
 
   const isRunning = trial.state === 'running' || trial.state === 'awaiting_user_input';
 
@@ -189,6 +195,8 @@ function App() {
                 <option value="openai/o1">O1</option>
               </optgroup>
               <optgroup label="Open Source">
+                <option value="deepseek-v4-pro">DeepSeek V4 Pro (direct API)</option>
+                <option value="qwen3.8-max">Qwen 3.8 Max (direct API)</option>
                 <option value="deepseek/deepseek-v3-0324">DeepSeek V3</option>
                 <option value="deepseek/deepseek-r1-0528">DeepSeek R1</option>
                 <option value="qwen/qwen-235b-a22b">Qwen 235B</option>
