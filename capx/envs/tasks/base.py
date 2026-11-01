@@ -151,6 +151,11 @@ class CodeExecutionEnvBase(Env):
         return f"{self._task_prompt}\nAPIs:\n" + "\n".join(docs)
 
     def _exec_user_code(self, code: str) -> dict[str, Any]:
+        for api in self._apis.values():
+            reset_execution_trace = getattr(api, "reset_execution_trace", None)
+            if callable(reset_execution_trace):
+                reset_execution_trace()
+
         obs = self._get_observation()
         # Update dynamic obs while retaining previously defined variables
         self._exec_globals["obs"] = obs
@@ -177,11 +182,21 @@ class CodeExecutionEnvBase(Env):
             # Always print full traceback to the redirected stderr (tee -> console and buffer)
             traceback.print_exc(file=tee_err)
 
+        api_trace: list[dict[str, Any]] = []
+        for api_name, api in self._apis.items():
+            get_execution_trace = getattr(api, "get_execution_trace", None)
+            if callable(get_execution_trace):
+                api_trace.extend(
+                    {"api_provider": api_name, **event}
+                    for event in get_execution_trace()
+                )
+
         return {
             "ok": ok,
             "stdout": stdout_buffer.getvalue(),
             "stderr": stderr_buffer.getvalue(),
             "result": self._exec_globals.get("RESULT"),
+            "api_trace": api_trace,
         }
 
     def _init_exec_globals(self) -> None:
@@ -294,6 +309,7 @@ class CodeExecutionEnvBase(Env):
             "stderr": exec_result["stderr"],
             "task_prompt": self._task_prompt,
             "task_completed": task_completed,
+            "api_trace": exec_result.get("api_trace", []),
         }
         return obs, reward, bool(terminated), bool(truncated), info
 

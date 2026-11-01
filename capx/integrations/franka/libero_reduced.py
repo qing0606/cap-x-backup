@@ -69,6 +69,7 @@ class FrankaLiberoApiReduced(ApiBase):
         self.cfg = None
         self._debug_output_dir: pathlib.Path | None = None
         self._sam3_point_debug_counter = 0
+        self._execution_trace: list[dict[str, Any]] = []
 
         # JIT warmup: trigger JAX compilation with a dummy IK call
         try:
@@ -91,8 +92,6 @@ class FrankaLiberoApiReduced(ApiBase):
         fns["close_gripper"] = self.close_gripper
 
         fns["goto_home_joint_position"] = self.goto_home_joint_position
-        fns["subsample_point_cloud"] = self.subsample_point_cloud
-        fns["filter_noise"] = self.filter_noise
 
         # # CuRobo, uncomment these for the coding agent to use them!
         # fns["parse_grasp_poses_for_curobo"] = self.parse_grasp_poses_for_curobo
@@ -131,6 +130,25 @@ class FrankaLiberoApiReduced(ApiBase):
         """
         self._debug_output_dir = pathlib.Path(output_dir) if output_dir else None
         self._sam3_point_debug_counter = 0
+
+    # The following trace methods are runner hooks, not functions exposed to
+    # the coding agent. They only report facts about public API calls.
+    def reset_execution_trace(self) -> None:
+        self._execution_trace = []
+
+    def get_execution_trace(self) -> list[dict[str, Any]]:
+        return [dict(event) for event in self._execution_trace]
+
+    def _trace_api(
+        self,
+        api: str,
+        stage: str,
+        status: str,
+        **details: Any,
+    ) -> None:
+        self._execution_trace.append(
+            {"api": api, "stage": stage, "status": status, **details}
+        )
 
     def _save_sam3_point_debug(
         self,
@@ -232,9 +250,35 @@ class FrankaLiberoApiReduced(ApiBase):
             >>> rgb = obs["agentview"]["images"]["rgb"]
             >>> masks = segment_sam3_point_prompt(rgb, (100, 100))
         """
-        results = self.sam3_point_prompt_fn(Image.fromarray(rgb), point_coords)
-        self._save_sam3_point_debug(rgb, point_coords, results)
-        return results
+        try:
+            results = self.sam3_point_prompt_fn(Image.fromarray(rgb), point_coords)
+            self._save_sam3_point_debug(rgb, point_coords, results)
+            candidates = [
+                {
+                    "score": round(float(result.get("score", 0.0)), 4),
+                    "area_pixels": int(np.asarray(result.get("mask", []), dtype=bool).sum()),
+                }
+                for result in results
+            ]
+            self._trace_api(
+                "segment_sam3_point_prompt",
+                "perception",
+                "ok",
+                point_xy=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
+                candidate_count=len(results),
+                candidates=candidates,
+            )
+            return results
+        except Exception as exc:
+            self._trace_api(
+                "segment_sam3_point_prompt",
+                "perception",
+                "error",
+                point_xy=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            raise
 
     def segment_sam3_text_prompt(
         self,
@@ -355,6 +399,10 @@ class FrankaLiberoApiReduced(ApiBase):
 
         z_min, z_max = map(float, z_range)
         if not z_min < z_max:
+            self._trace_api(
+                "plan_grasp", "grasp_planning", "error",
+                error_type="ValueError", error="invalid_z_range", z_range=[z_min, z_max],
+            )
             raise ValueError(f"z_range must satisfy min < max, got {z_range}")
 
         finite_depth = np.isfinite(depth)
@@ -366,30 +414,57 @@ class FrankaLiberoApiReduced(ApiBase):
                 if finite_values.size == 0
                 else f"observed depth range [{finite_values.min():.3f}, {finite_values.max():.3f}] m"
             )
+            self._trace_api(
+                "plan_grasp", "grasp_planning", "error",
+                error_type="ValueError", error="no_valid_scene_depth", z_range=[z_min, z_max],
+            )
             raise ValueError(
                 "No scene depth lies inside plan_grasp z_range "
                 f"[{z_min:.3f}, {z_max:.3f}] m ({observed_range})."
             )
 
         if not np.any(valid_depth & (segmentation > 0)):
+            self._trace_api(
+                "plan_grasp", "grasp_planning", "error",
+                error_type="ValueError", error="mask_has_no_valid_depth", z_range=[z_min, z_max],
+            )
             raise ValueError(
                 "The segmentation mask contains no pixels with valid depth inside "
                 f"plan_grasp z_range [{z_min:.3f}, {z_max:.3f}] m."
             )
 
-        grasp_sample, grasp_scores, _ = self.grasp_net_plan_fn(
-            depth,
-            intrinsics,
-            segmentation,
-            1,
-            z_range=[z_min, z_max],
-        )
+        try:
+            grasp_sample, grasp_scores, _ = self.grasp_net_plan_fn(
+                depth,
+                intrinsics,
+                segmentation,
+                1,
+                z_range=[z_min, z_max],
+            )
+        except Exception as exc:
+            self._trace_api(
+                "plan_grasp", "grasp_planning", "error",
+                error_type=type(exc).__name__, error=str(exc), z_range=[z_min, z_max],
+            )
+            raise
 
-        assert len(grasp_sample) > 0, "No grasp candidates found"
+        if len(grasp_sample) == 0:
+            self._trace_api(
+                "plan_grasp", "grasp_planning", "error",
+                error_type="NoCandidates", error="No grasp candidates found", candidate_count=0,
+            )
+            raise AssertionError("No grasp candidates found")
 
         grasp_sample_tf = (
             vtf.SE3.from_matrix(grasp_sample) @ vtf.SE3.from_translation(np.array([0, 0, 0.12]))
         ).as_matrix()
+        self._trace_api(
+            "plan_grasp", "grasp_planning", "ok",
+            candidate_count=int(len(grasp_sample_tf)),
+            top_score=round(float(np.max(grasp_scores)), 4),
+            mask_pixels=int((segmentation > 0).sum()),
+            z_range=[z_min, z_max],
+        )
         return grasp_sample_tf, grasp_scores
 
     def plan_grasp_from_point_clouds(
@@ -470,14 +545,24 @@ class FrankaLiberoApiReduced(ApiBase):
                 )
                 if label != "requested":
                     logger.info("IK solved with fallback orientation: %s", label)
-                return extract_arm_joints(self.cfg)
+                joints = extract_arm_joints(self.cfg)
+                self._trace_api(
+                    "solve_ik", "ik", "ok",
+                    target_position=np.round(pos, 4).tolist(),
+                    orientation=label,
+                )
+                return joints
             except Exception:
                 logger.warning("IK failed with orientation '%s', trying next fallback", label)
                 continue
 
-        raise RuntimeError(
-            f"IK failed for position {pos} with all orientation fallbacks"
+        error = f"IK failed for position {pos} with all orientation fallbacks"
+        self._trace_api(
+            "solve_ik", "ik", "error",
+            target_position=np.round(pos, 4).tolist(),
+            error_type="IKFailure", error=error,
         )
+        raise RuntimeError(error)
 
     # Single arm control APIs
 
@@ -498,7 +583,15 @@ class FrankaLiberoApiReduced(ApiBase):
             >>> move_to_joints(joints)
         """
         joints = np.asarray(joints, dtype=np.float64).reshape(7)
-        self._env.move_to_joints_blocking(joints)
+        try:
+            self._env.move_to_joints_blocking(joints)
+        except Exception as exc:
+            self._trace_api(
+                "move_to_joints", "motion_execution", "error",
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        self._trace_api("move_to_joints", "motion_execution", "ok")
 
         # self._env.move_to_joints_non_blocking(joints)
 
@@ -508,7 +601,15 @@ class FrankaLiberoApiReduced(ApiBase):
         Args:
             None
         """
-        _open_gripper(self._env, steps=30)
+        try:
+            _open_gripper(self._env, steps=30)
+        except Exception as exc:
+            self._trace_api(
+                "open_gripper", "motion_execution", "error",
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        self._trace_api("open_gripper", "motion_execution", "ok")
 
     def close_gripper(self) -> None:
         """Close gripper fully.
@@ -516,7 +617,15 @@ class FrankaLiberoApiReduced(ApiBase):
         Args:
             None
         """
-        _close_gripper(self._env, steps=30)
+        try:
+            _close_gripper(self._env, steps=30)
+        except Exception as exc:
+            self._trace_api(
+                "close_gripper", "motion_execution", "error",
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        self._trace_api("close_gripper", "motion_execution", "ok")
 
     def goto_pose(
         self,
@@ -556,7 +665,15 @@ class FrankaLiberoApiReduced(ApiBase):
         if home is None:
             raise RuntimeError("Home joint position is unavailable in the current environment.")
         joints = np.asarray(home, dtype=np.float64).reshape(7)
-        self._env.move_to_joints_blocking(joints)
+        try:
+            self._env.move_to_joints_blocking(joints)
+        except Exception as exc:
+            self._trace_api(
+                "goto_home_joint_position", "motion_execution", "error",
+                error_type=type(exc).__name__, error=str(exc),
+            )
+            raise
+        self._trace_api("goto_home_joint_position", "motion_execution", "ok")
     
     def subsample_point_cloud(self, pc: np.ndarray, max_points: int = 10000) -> np.ndarray:
         """Randomly subsample a point cloud to a maximum number of points.

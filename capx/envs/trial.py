@@ -183,6 +183,104 @@ def _prompt_as_text(prompt: list[dict[str, Any]]) -> str:
     return "\n\n".join(line for line in lines if line)
 
 
+def _rounded_vector(value: Any, length: int) -> list[float] | None:
+    """Convert one fixed-size numeric observation to prompt-safe JSON."""
+    try:
+        vector = np.asarray(value, dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return None
+    if vector.size != length or not np.all(np.isfinite(vector)):
+        return None
+    return np.round(vector, 4).tolist()
+
+
+def _format_environment_feedback(
+    obs: dict[str, Any],
+    info_step: dict[str, Any],
+    turn_index: int,
+    terminated: bool,
+    truncated: bool,
+    config: dict[str, Any],
+) -> str:
+    """Create compact, non-privileged feedback from observed execution facts."""
+    if not config.get("structured_environment_feedback", False):
+        return "Structured environment feedback is disabled."
+
+    cartesian = _rounded_vector(obs.get("robot_cartesian_pos"), 8)
+    joints = _rounded_vector(obs.get("robot_joint_pos"), 8)
+    robot: dict[str, Any] = {}
+    if cartesian is not None:
+        robot["end_effector_position_xyz"] = cartesian[:3]
+        robot["end_effector_quaternion_wxyz"] = cartesian[3:7]
+        robot["gripper_opening"] = cartesian[7]
+    if joints is not None:
+        robot["joint_positions_with_gripper"] = joints
+
+    return json.dumps(
+        {
+            "execution": {
+                "sandbox_rc": info_step.get("sandbox_rc"),
+                "terminated": bool(terminated),
+                "truncated": bool(truncated),
+            },
+            "robot_final_state": robot,
+            "api_trace": info_step.get("api_trace", []),
+            "attempt_summary": _summarize_attempt(turn_index, info_step),
+        },
+        indent=2,
+        default=str,
+    )
+
+
+def _summarize_attempt(turn_index: int, info_step: dict[str, Any]) -> dict[str, Any]:
+    """Summarise one attempt without inferring object state or task semantics."""
+    trace = info_step.get("api_trace", [])
+    errors = [event for event in trace if event.get("status") == "error"]
+    summary: dict[str, Any] = {
+        "attempt": turn_index + 1,
+        "sandbox_rc": info_step.get("sandbox_rc"),
+        "api_calls": [
+            {
+                "api": event.get("api"),
+                "stage": event.get("stage"),
+                "status": event.get("status"),
+                "candidate_count": event.get("candidate_count"),
+                "orientation": event.get("orientation"),
+            }
+            for event in trace
+        ],
+    }
+    if errors:
+        error = errors[-1]
+        summary.update(
+            {
+                "failure_stage": error.get("stage", "unknown"),
+                "failure_type": error.get("error_type", "unknown"),
+                "error": error.get("error", ""),
+            }
+        )
+    elif info_step.get("sandbox_rc") != 0:
+        stderr_lines = (info_step.get("stderr") or "").splitlines()
+        summary.update(
+            {
+                "failure_stage": "python_runtime",
+                "failure_type": "execution_error",
+                "error": stderr_lines[-1] if stderr_lines else "unknown error",
+            }
+        )
+    else:
+        summary["failure_stage"] = None
+        summary["execution_status"] = "completed_without_api_error"
+    return summary
+
+
+def _format_attempt_history(attempt_history: list[dict[str, Any]]) -> str:
+    """Format only earlier attempts; the immediately prior attempt is full above."""
+    if not attempt_history:
+        return "No earlier attempts exist."
+    return json.dumps(attempt_history, indent=2, default=str)
+
+
 def _save_turn_feedback(
     config: dict[str, Any],
     trial: int,
@@ -190,7 +288,7 @@ def _save_turn_feedback(
     decision_prompt: list[dict[str, Any]],
     decision: str,
     reasoning: str | None,
-    feedback_image: Image.Image | None,
+    feedback_images: list[Image.Image],
 ) -> None:
     """Save the feedback shown to the model after one execution turn."""
     if not config.get("output_dir"):
@@ -201,8 +299,9 @@ def _save_turn_feedback(
         f.write(_prompt_as_text(decision_prompt))
     with open(os.path.join(turn_dir, "feedback_decision.json"), "w") as f:
         json.dump({"decision": decision, "reasoning": reasoning or ""}, f, indent=2)
-    if feedback_image is not None:
-        feedback_image.save(os.path.join(turn_dir, "feedback_current_agentview.png"))
+    for image_idx, image in enumerate(feedback_images):
+        name = "feedback_current_agentview.png" if image_idx == 0 else "feedback_current_wrist.png"
+        image.save(os.path.join(turn_dir, name))
 
 
 def _save_initial_turn_images(
@@ -218,6 +317,59 @@ def _save_initial_turn_images(
         image.save(os.path.join(turn_dir, name))
 
 
+def _save_reset_turn_images(
+    env: CodeExecutionEnvBase,
+    config: dict[str, Any],
+    trial: int,
+    turn_index: int,
+) -> None:
+    """Save the initial scene restored before a regenerated program runs."""
+    if not config.get("output_dir"):
+        return
+    turn_dir = _turn_dir(config, trial, turn_index)
+    os.makedirs(turn_dir, exist_ok=True)
+    if hasattr(env, "render"):
+        image = env.render()
+        if image is not None:
+            Image.fromarray(image).save(os.path.join(turn_dir, "input_reset_agentview.png"))
+    if config.get("use_wrist_camera") and hasattr(env, "render_wrist"):
+        wrist_image = env.render_wrist()
+        if wrist_image is not None:
+            Image.fromarray(wrist_image).save(
+                os.path.join(turn_dir, "input_reset_wrist.png")
+            )
+
+
+def _reset_before_regeneration(
+    env: CodeExecutionEnvBase,
+    config: dict[str, Any],
+    trial: int,
+    turn_index: int,
+) -> dict[str, Any]:
+    """Restore the identical trial initial state for a replacement program.
+
+    Feedback has already been captured from the failed attempt when this
+    helper is called. Video capture is paused during reset so LIBERO's
+    settling steps are not attributed to either program execution.
+    """
+    should_record = config["record_video"] or config.get("use_video_differencing", False)
+    use_wrist = config.get("use_wrist_camera", False)
+    if should_record and hasattr(env, "enable_video_capture"):
+        env.enable_video_capture(False, clear=False, wrist_camera=use_wrist)
+
+    obs, _ = env.reset(options={"trial": trial}, seed=trial)
+    obs["full_prompt"] = copy.deepcopy(obs["full_prompt"])
+    _patch_libero_goal(env, obs)
+
+    if should_record and hasattr(env, "enable_video_capture"):
+        # Retain prior turns in the trial-wide buffer; the next frame range
+        # begins after this reset-state frame.
+        env.enable_video_capture(True, clear=False, wrist_camera=use_wrist)
+
+    _save_reset_turn_images(env, config, trial, turn_index)
+    return obs
+
+
 def _save_trial_video(
     env: CodeExecutionEnvBase,
     config: dict[str, Any],
@@ -229,7 +381,11 @@ def _save_trial_video(
     suffix_extra: str = "",
 ) -> None:
     """Save recorded video frames from the environment, if available."""
-    if not config["record_video"] or not hasattr(env, "get_video_frames"):
+    if (
+        not config["record_video"]
+        or not config.get("save_aggregate_code_and_video", True)
+        or not hasattr(env, "get_video_frames")
+    ):
         return
     frames = env.get_video_frames(clear=True)
     if not frames or not config["output_dir"]:
@@ -325,6 +481,8 @@ def _save_turn_execution_record(
         "truncated": truncated,
         "stdout": info_step.get("stdout", ""),
         "stderr": info_step.get("stderr", ""),
+        "api_trace": info_step.get("api_trace", []),
+        "attempt_summary": _summarize_attempt(turn_index, info_step),
         "model_generation": (metadata or {}).get("generation"),
         "regenerated": bool((metadata or {}).get("regenerated", False)),
     }
@@ -342,11 +500,11 @@ def _save_turn_and_combined_videos(
     reward: float,
     turn_frame_ranges: list[tuple[int, int]],
 ) -> None:
-    """Save per-turn videos and a combined video of all turns.
+    """Save per-turn videos and, optionally, a combined video of all turns.
 
     Gets all frames from the environment (clearing the buffer), then writes:
       - ``turn_XX/video_execution.mp4`` for each turn
-      - ``video_combined.mp4`` at the trial root
+      - optionally ``video_combined.mp4`` at the trial root
       - If wrist camera is enabled: ``turn_XX/video_execution_wrist.mp4``.
     """
     if not config["record_video"] or not config["output_dir"]:
@@ -375,8 +533,9 @@ def _save_turn_and_combined_videos(
         if turn_frames:
             _write_video(turn_frames, _turn_dir(config, trial, i), suffix="execution")
 
-    # Combined video
-    _write_video(all_frames, base_dir, suffix="combined")
+    save_aggregate = config.get("save_aggregate_code_and_video", True)
+    if save_aggregate:
+        _write_video(all_frames, base_dir, suffix="combined")
 
     # Wrist camera videos
     if config.get("use_wrist_camera") and hasattr(env, "get_wrist_video_frames"):
@@ -386,7 +545,8 @@ def _save_turn_and_combined_videos(
                 wrist_turn = wrist_frames[start:end]
                 if wrist_turn:
                     _write_video(wrist_turn, _turn_dir(config, trial, i), suffix="execution_wrist")
-            _write_video(wrist_frames, base_dir, suffix="combined_wrist")
+            if save_aggregate:
+                _write_video(wrist_frames, base_dir, suffix="combined_wrist")
 
 
 # ---------------------------------------------------------------------------
@@ -702,6 +862,11 @@ def _handle_multi_turn_step(
     visual_feedback_imgs: list,
     visual_feedback_base64_history: list[str],
     stderr_history: list[str],
+    attempt_history: list[dict[str, Any]],
+    initial_visual_feedback: list[str],
+    reward: float,
+    terminated: bool,
+    truncated: bool,
     turn_frames: list[np.ndarray] | None = None,
     wrist_turn_frames: list[np.ndarray] | None = None,
     wrist_base64_history: list[str] | None = None,
@@ -723,32 +888,43 @@ def _handle_multi_turn_step(
     """
     use_wrist = config.get("use_wrist_camera", False)
 
-    executed_code = "\n".join(code_blocks[:code_block_idx])
+    # When every regenerated program starts from a reset scene, show only the
+    # program whose result is being revised, not a misleading sequential join.
+    if config.get("reset_before_regeneration", False):
+        executed_code = code_blocks[code_block_idx - 1]
+    else:
+        executed_code = "\n".join(code_blocks[:code_block_idx])
     complete_multi_turn_prompt = multi_turn_prompt.format(
         executed_code=executed_code,
         console_stdout=info_step["stdout"],
         console_stderr=info_step["stderr"],
+        environment_feedback=_format_environment_feedback(
+            obs, info_step, code_block_idx - 1, terminated, truncated, config
+        ),
+        attempt_history=_format_attempt_history(attempt_history),
     )
 
     if info_step["stderr"] != "":
         stderr_history.append(info_step["stderr"])
 
     # Capture visual feedback if applicable
-    visual_feedback_base64 = None
+    visual_feedback_base64: list[str] | None = None
     needs_visual = (
         (config["use_visual_feedback"] and args.model in VLM_MODELS)
         or (config["use_img_differencing"] and visual_differencing_args.model in VLM_MODELS)
     )
     if needs_visual and hasattr(env, "render"):
-        vf_base64, vf_img = _get_visual_feedback(env)
-        visual_feedback_imgs.append(vf_img)
-        visual_feedback_base64_history.append(vf_base64)
-
-        # Also capture wrist camera snapshot for image-based multiview
-        if use_wrist and hasattr(env, "render_wrist") and wrist_base64_history is not None:
-            wrist_result = _get_visual_feedback(env, use_wrist_camera=True)
-            if wrist_result[0] is not None and isinstance(wrist_result[0], list) and len(wrist_result[0]) > 1:
-                wrist_base64_history.append(wrist_result[0][1])  # index 1 = wrist image
+        vf_base64, vf_img = _get_visual_feedback(env, use_wrist_camera=use_wrist)
+        if isinstance(vf_base64, list) and isinstance(vf_img, list):
+            visual_feedback_base64 = vf_base64
+            visual_feedback_imgs.extend(vf_img)
+            visual_feedback_base64_history.append(vf_base64[0])
+            if len(vf_base64) > 1 and wrist_base64_history is not None:
+                wrist_base64_history.append(vf_base64[1])
+        elif isinstance(vf_base64, str) and isinstance(vf_img, Image.Image):
+            visual_feedback_base64 = [vf_base64]
+            visual_feedback_imgs.append(vf_img)
+            visual_feedback_base64_history.append(vf_base64)
 
     # Determine differencing feedback
     differencing_feedback = None
@@ -770,19 +946,19 @@ def _handle_multi_turn_step(
     # Only pass visual feedback to prompt if visual_feedback is enabled
     if not config["use_visual_feedback"]:
         visual_feedback_base64 = None
-    elif needs_visual and hasattr(env, "render"):
-        visual_feedback_base64 = visual_feedback_base64_history[-1] if visual_feedback_base64_history else None
 
     # Build decision prompt
     if args.use_legacy_multi_turn_decision_prompt:
         print("Using legacy multi-turn decision prompt")
         decision_prompt = _build_multi_turn_decision_prompt_legacy(
             obs, complete_multi_turn_prompt, visual_feedback_base64, differencing_feedback,
+            initial_visual_feedback=initial_visual_feedback,
             is_video_feedback=is_video_feedback,
         )
     else:
         decision_prompt = _build_multi_turn_decision_prompt(
             obs, complete_multi_turn_prompt, visual_feedback_base64, differencing_feedback,
+            initial_visual_feedback=initial_visual_feedback,
             is_video_feedback=is_video_feedback,
         )
 
@@ -856,6 +1032,7 @@ def _run_single_trial(
     code_block_metadata: list[dict[str, Any]] = []
     all_responses: list[dict[str, Any]] = []
     stderr_history: list[str] = []
+    attempt_history: list[dict[str, Any]] = []
     num_regenerations = 0
     num_finishes = 0
     # Includes the initial response. A value of 3 means: initial code plus at
@@ -909,6 +1086,10 @@ def _run_single_trial(
                 f"data:image/png;base64,"
                 f"{base64.b64encode(buf.getvalue()).decode('utf-8')}"
             )
+
+    initial_visual_feedback = list(visual_feedback_base64_history[:1])
+    if wrist_base64_history:
+        initial_visual_feedback.extend(wrist_base64_history[:1])
 
     # --- 3. Initial code generation ---
     trial_dir = _trial_video_dir(config, trial, {}, 0.0)
@@ -1059,18 +1240,21 @@ def _run_single_trial(
                 env, obs, args, config, visual_differencing_args,
                 multi_turn_prompt, code_blocks, code_block_idx, info_step,
                 task_description, visual_feedback_imgs, visual_feedback_base64_history,
-                stderr_history,
+                stderr_history, attempt_history, initial_visual_feedback,
+                reward, terminated, truncated,
                 turn_frames=turn_frames,
                 wrist_turn_frames=wrist_turn_frames,
                 wrist_base64_history=wrist_base64_history,
             )
             num_model_generations += 1
-            feedback_image = (
-                visual_feedback_imgs[-1] if len(visual_feedback_imgs) > feedback_image_count else None
-            )
             _save_turn_feedback(
-                config, trial, turn_index, decision_prompt, decision, mt_reasoning, feedback_image
+                config, trial, turn_index, decision_prompt, decision, mt_reasoning,
+                visual_feedback_imgs[feedback_image_count:],
             )
+
+            # The immediately prior attempt is present in full in this query;
+            # this list is only sent on later queries as compact history.
+            attempt_history.append(_summarize_attempt(turn_index, info_step))
 
             if mt_ensemble is not None:
                 mt_ensemble["regeneration"] = num_regenerations + 1
@@ -1104,6 +1288,10 @@ def _run_single_trial(
                     * len(new_blocks)
                 )
                 num_regenerations += 1
+                if new_blocks and config.get("reset_before_regeneration", False):
+                    obs = _reset_before_regeneration(
+                        env, config, trial, turn_index=code_block_idx,
+                    )
                 if partial_artifacts is not None:
                     partial_artifacts["num_regenerations"] = num_regenerations
 
@@ -1170,13 +1358,19 @@ def _run_single_trial(
         ensemble_data=ensemble_data,
         multiturn_ensemble_data=multiturn_ensemble_data,
     )
+    if code_path is None and code_block_idx > 0:
+        latest_turn_code = os.path.join(
+            _turn_dir(config, trial, code_block_idx - 1), "executed_code.py"
+        )
+        if os.path.exists(latest_turn_code):
+            code_path = latest_turn_code
 
     # Save per-turn and combined videos
     if recording_frames and turn_frame_ranges:
         _save_turn_and_combined_videos(
             env, config, trial, info_step, reward, turn_frame_ranges,
         )
-    else:
+    elif config.get("save_aggregate_code_and_video", True):
         _save_trial_video(env, config, trial, info_step, reward, num_code_blocks)
 
     success = info_step["sandbox_rc"] == 0

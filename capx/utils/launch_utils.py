@@ -190,12 +190,34 @@ def _extract_code(content: str) -> list[str]:
     return [content]
 
 
+def _append_labeled_images(
+    content: list[dict],
+    label: str,
+    images: str | list[str] | None,
+) -> None:
+    """Append one or two labelled images to a chat content list."""
+    if images is None:
+        return
+    image_list = [images] if isinstance(images, str) else images
+    if not image_list:
+        return
+    content.append({"type": "text", "text": label})
+    view_names = ("agentview", "wrist view")
+    for image_idx, image in enumerate(image_list):
+        if len(image_list) > 1:
+            content.append(
+                {"type": "text", "text": f"{view_names[min(image_idx, 1)]}:"}
+            )
+        content.append({"type": "image_url", "image_url": {"url": image}})
+
+
 def _build_multi_turn_decision_prompt_legacy(
     obs: dict[str, np.ndarray],
     complete_multi_turn_prompt: str,
-    visual_feedback: str | None = None,
+    visual_feedback: str | list[str] | None = None,
     visual_differencing_feedback: str | None = None,
     *,
+    initial_visual_feedback: str | list[str] | None = None,
     is_video_feedback: bool = False,
 ) -> list[dict]:
     """Build the multi-turn decision prompt for the model.
@@ -211,20 +233,20 @@ def _build_multi_turn_decision_prompt_legacy(
         The multi-turn decision prompt as a list of dictionaries
     """
     multi_turn_decision_prompt = copy.deepcopy(obs["full_prompt"])
-    # TODO: I think the order of the content is important, unsure if it should be before or after the complete_multi_turn_prompt
+    _append_labeled_images(
+        multi_turn_decision_prompt[-1]["content"],
+        "Included below are images of the original initial state. "
+        "A regenerated program will start from this state.",
+        initial_visual_feedback,
+    )
     multi_turn_decision_prompt[-1]["content"].append(
         {"type": "text", "text": complete_multi_turn_prompt}
     )
-    if visual_feedback is not None:
-        multi_turn_decision_prompt[-1]["content"].append(
-            {
-                "type": "text",
-                "text": "Included below is an image of the current state of the environment (after the code above was executed).",
-            }
-        )
-        multi_turn_decision_prompt[-1]["content"].append(
-            {"type": "image_url", "image_url": {"url": visual_feedback}}
-        )
+    _append_labeled_images(
+        multi_turn_decision_prompt[-1]["content"],
+        "Included below are images of the environment after the program above was executed.",
+        visual_feedback,
+    )
     if visual_differencing_feedback is not None:
         if is_video_feedback:
             feedback_header = (
@@ -252,9 +274,10 @@ def _build_multi_turn_decision_prompt_legacy(
 def _build_multi_turn_decision_prompt(
     obs: dict[str, np.ndarray],
     complete_multi_turn_prompt: str,
-    visual_feedback: str | None = None,
+    visual_feedback: str | list[str] | None = None,
     visual_differencing_feedback: str | None = None,
     *,
+    initial_visual_feedback: str | list[str] | None = None,
     is_video_feedback: bool = False,
 ) -> list[dict]:
     """Build the multi-turn decision prompt for the model.
@@ -270,20 +293,20 @@ def _build_multi_turn_decision_prompt(
         The multi-turn decision prompt as a list of dictionaries
     """
     multi_turn_decision_prompt = copy.deepcopy(obs["full_prompt"])
-    # TODO: I think the order of the content is important, unsure if it should be before or after the complete_multi_turn_prompt
+    _append_labeled_images(
+        multi_turn_decision_prompt[-1]["content"],
+        "Included below are images of the original initial state. "
+        "A regenerated program will start from this state.",
+        initial_visual_feedback,
+    )
     multi_turn_decision_prompt[-1]["content"].append(
         {"type": "text", "text": complete_multi_turn_prompt}
     )
-    if visual_feedback is not None:
-        multi_turn_decision_prompt[-1]["content"].append(
-            {
-                "type": "text",
-                "text": "Included below is an image of the current state of the environment (after the code above was executed).",
-            }
-        )
-        multi_turn_decision_prompt[-1]["content"].append(
-            {"type": "image_url", "image_url": {"url": visual_feedback}}
-        )
+    _append_labeled_images(
+        multi_turn_decision_prompt[-1]["content"],
+        "Included below are images of the environment after the program above was executed.",
+        visual_feedback,
+    )
     if visual_differencing_feedback is not None:
         if is_video_feedback:
             feedback_header = (
@@ -393,7 +416,8 @@ def _save_trial_artifacts(
     """Save final aggregate artifacts or one turn's program-state snapshot.
 
     Returns:
-        Path to the saved code file, or None if output_dir is not set.
+        Path to the saved aggregate code file, or None when aggregate code
+        output is disabled or output_dir is not set.
     """
     if not config["output_dir"]:
         return None
@@ -403,7 +427,7 @@ def _save_trial_artifacts(
     is_final = artifact_label == "final"
     if is_final:
         artifact_dir = trial_dir
-        code_name = "code.py"
+        code_name = "code.py" if config.get("save_aggregate_code_and_video", True) else None
         responses_name = "all_responses.json"
         summary_name = "summary.txt"
     else:
@@ -415,9 +439,11 @@ def _save_trial_artifacts(
         responses_name = "responses_after_execution.json"
         summary_name = "summary_after_execution.txt"
 
-    code_path_obj = artifact_dir / code_name
-    code_path_obj.write_text(final_code)
-    code_path = str(code_path_obj)
+    code_path = None
+    if code_name is not None:
+        code_path_obj = artifact_dir / code_name
+        code_path_obj.write_text(final_code)
+        code_path = str(code_path_obj)
 
     (artifact_dir / responses_name).write_text(json.dumps(all_responses, indent=2))
     (artifact_dir / summary_name).write_text("\n".join(log_lines))

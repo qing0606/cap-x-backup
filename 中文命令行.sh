@@ -51,10 +51,24 @@ do
         --server-url http://127.0.0.1:8110/chat/completions \
         --temperature 0.2 \
         --max-tokens 8192 \
-        --total-trials 3 \
+        --total-trials 1 \
         --seed 0 \
         --debug True
 done
+
+
+.venv-libero/bin/python scripts/probe_qwen_point_prompt_variants.py \
+    --image outputs/qwen3.8-max/spatial_0/trial_00/turn_00/input_initial_agentview.png \
+    --task "Place the black bowl that is between the plate and the ramekin on the plate."
+
+.venv-libero/bin/python scripts/probe_qwen_point_prompt_variants.py \
+    --image outputs/qwen3.8-max/drawer_goal_0/trial_00/turn_00/input_initial_agentview.png \
+    --task "Open the middle drawer of the cabinet."
+
+.venv-libero/bin/python scripts/probe_qwen_point_prompt_variants.py \
+    --image outputs/qwen3.8-max/stove_goal_7/trial_00/turn_00/input_initial_agentview.png \
+    --task "Turn on the stove."
+
 
 # ==================== CaP-RL====================
 nvidia-smi
