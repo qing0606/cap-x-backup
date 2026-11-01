@@ -1,0 +1,57 @@
+# Qwen 3.8 Max Pilot: articulated-object task.
+# LIBERO Goal task 7: turn on the stove.
+env:
+  _target_: capx.envs.tasks.franka.franka_libero_env.FrankaLiberoCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.libero.FrankaLiberoEnv
+      suite_name: libero_goal
+      task_id: 7
+    privileged: false
+    apis: [FrankaLiberoApiReduced]
+    prompt: |
+      You are controlling a Franka Emika robot with API described below.
+      Goal: {libero_environment_goal}
+      You receive an image of the initial scene. You may write Python comments
+      for reasoning but ONLY write executable Python code, without code fences.
+      Use the available APIs to observe, reason, and act.
+    multi_turn_prompt: |
+      The following code blocks were just executed:
+      ```python
+      {executed_code}
+      ```
+      The current console stdout is:
+      ```
+      {console_stdout}
+      ```
+      The current console stderr is:
+      ```
+      {console_stderr}
+      ```
+      Respond with exactly one of:
+      - `REGENERATE` followed immediately by new Python code in a fenced code block.
+      - `FINISH` if the task appears complete.
+api_servers:
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+  - _target_: capx.serving.launch_contact_graspnet_server.main
+    port: 8115
+    host: 127.0.0.1
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+    checkpoint_path: /home/fankeqing/models/sam3/sam3.pt
+record_video: true
+output_dir: ./outputs/stove_goal_7
+use_visual_feedback: true
+use_wrist_camera: true
+save_multiturn_prompts: true
+max_model_generations: 3
+trials: 3
+seed: 0
+num_workers: 1

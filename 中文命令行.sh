@@ -8,6 +8,8 @@ source /home/fankeqing/projects/cap-x/.venv/bin/activate
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 source /home/fankeqing/.config/cap-x/secrets.env
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
 uv run --no-sync --active capx/serving/openrouter_server.py \
     --api-key "$QWEN_API_KEY" \
     --base-url "https://dashscope.aliyuncs.com/compatible-mode/v1" \
@@ -16,18 +18,43 @@ uv run --no-sync --active capx/serving/openrouter_server.py \
 # ---- 终端 2：运行 1 个 LIBERO Spatial trial（无 Web UI）----
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
-export CAPX_MODEL_REQUEST_TIMEOUT_SECOND=1000
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
 
 uv run --no-sync --active capx/envs/launch.py \
     --config-path env_configs/libero/franka_libero_spatial_0_reduced_qwen.yaml \
     --model qwen3.8-max \
     --server-url http://127.0.0.1:8110/chat/completions \
     --temperature 0.2 \
-    --max-tokens 2048 \
-    --debug True
+    --max-tokens 8192 \
 
 # 输出会写入 outputs/franka_libero_spatial_0_reduced_qwen/。
 # 批量实验时，可覆盖 --total-trials、--num-workers、--seed 和 --output-dir。
+
+# ---- 终端 2：运行 3 类交互 Qwen Pilot（顺序执行，共 6 个 episode）----
+# 基础抓取放置、开抽屉、开炉灶；每个任务固定 2 个 seed（trial 0、1），
+# 每个 episode 最多 3 次模型生成。
+cd /home/fankeqing/projects/cap-x
+source .venv-libero/bin/activate
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
+for config in \
+    env_configs/libero/pilot_qwen/spatial_0.yaml \
+    env_configs/libero/pilot_qwen/drawer_goal_0.yaml \
+    env_configs/libero/pilot_qwen/stove_goal_7.yaml
+do
+    uv run --no-sync --active capx/envs/launch.py \
+        --config-path "$config" \
+        --model qwen3.8-max \
+        --server-url http://127.0.0.1:8110/chat/completions \
+        --temperature 0.2 \
+        --max-tokens 8192 \
+        --total-trials 3 \
+        --seed 0 \
+        --debug True
+done
 
 # ==================== CaP-RL====================
 nvidia-smi

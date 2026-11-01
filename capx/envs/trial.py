@@ -75,15 +75,18 @@ def _save_model_code_round(
     round_idx: int,
     decision: str,
     code_blocks: list[str],
+    *,
+    turn_index: int,
+    raw_response: str | None = None,
 ) -> None:
-    """Persist one model generation without overwriting later regenerations."""
+    """Persist one model generation inside the turn that will execute it."""
     output_dir = config.get("output_dir")
     if not output_dir:
         return
 
-    round_dir = os.path.join(output_dir, "model_code_by_round", f"trial_{trial:02d}")
-    os.makedirs(round_dir, exist_ok=True)
-    path = os.path.join(round_dir, f"round_{round_idx:02d}_{decision}.py")
+    turn_dir = _turn_dir(config, trial, turn_index)
+    os.makedirs(turn_dir, exist_ok=True)
+    path = os.path.join(turn_dir, f"model_code_round_{round_idx:02d}_{decision}.py")
     parts = [
         f"# Model generation round {round_idx} ({decision}).",
         "# Each section below is one code block returned in this response.",
@@ -94,6 +97,11 @@ def _save_model_code_round(
         parts.append("# No Python code block was returned.")
     with open(path, "w") as f:
         f.write("\n".join(parts) + "\n")
+    if raw_response is not None:
+        with open(
+            os.path.join(turn_dir, f"model_response_round_{round_idx:02d}_{decision}.txt"), "w"
+        ) as f:
+            f.write(raw_response)
 
 
 def _build_log_lines(
@@ -142,12 +150,72 @@ def _trial_video_dir(
     info_step: dict[str, Any],
     reward: float,
 ) -> str:
-    """Return the trial output directory path used for video saving."""
-    return os.path.join(
-        config["output_dir"],
-        f"trial_{trial:02d}_sandboxrc_{info_step['sandbox_rc']}_reward_{reward:.3f}"
-        f"_taskcompleted_{int(info_step.get('task_completed', False))}",
-    )
+    """Return the stable output directory path used by one trial's artifacts."""
+    return os.path.join(config["output_dir"], f"trial_{trial:02d}")
+
+
+def _turn_dir(config: dict[str, Any], trial: int, turn_index: int) -> str:
+    """Return the stable directory that contains one executed code turn."""
+    return os.path.join(_trial_video_dir(config, trial, {}, 0.0), f"turn_{turn_index:02d}")
+
+
+def _set_api_debug_output_dir(env: CodeExecutionEnvBase, output_dir: str | None) -> None:
+    """Route optional API diagnostics (such as SAM3 masks) into one turn directory."""
+    for api in getattr(env, "_apis", {}).values():
+        set_debug_output_dir = getattr(api, "set_debug_output_dir", None)
+        if callable(set_debug_output_dir):
+            set_debug_output_dir(output_dir)
+
+
+def _prompt_as_text(prompt: list[dict[str, Any]]) -> str:
+    """Extract text from a multimodal prompt without dumping embedded image bytes."""
+    lines: list[str] = []
+    for message in prompt:
+        content = message.get("content", [])
+        if isinstance(content, str):
+            lines.append(content)
+            continue
+        for part in content:
+            if isinstance(part, str):
+                lines.append(part)
+            elif isinstance(part, dict) and part.get("type") in {"text", "input_text"}:
+                lines.append(str(part.get("text", "")))
+    return "\n\n".join(line for line in lines if line)
+
+
+def _save_turn_feedback(
+    config: dict[str, Any],
+    trial: int,
+    turn_index: int,
+    decision_prompt: list[dict[str, Any]],
+    decision: str,
+    reasoning: str | None,
+    feedback_image: Image.Image | None,
+) -> None:
+    """Save the feedback shown to the model after one execution turn."""
+    if not config.get("output_dir"):
+        return
+    turn_dir = _turn_dir(config, trial, turn_index)
+    os.makedirs(turn_dir, exist_ok=True)
+    with open(os.path.join(turn_dir, "feedback_prompt.txt"), "w") as f:
+        f.write(_prompt_as_text(decision_prompt))
+    with open(os.path.join(turn_dir, "feedback_decision.json"), "w") as f:
+        json.dump({"decision": decision, "reasoning": reasoning or ""}, f, indent=2)
+    if feedback_image is not None:
+        feedback_image.save(os.path.join(turn_dir, "feedback_current_agentview.png"))
+
+
+def _save_initial_turn_images(
+    config: dict[str, Any], trial: int, visual_feedback_imgs: list[Image.Image]
+) -> None:
+    """Save the initial model inputs in turn_00 beside its generated program."""
+    if not config.get("output_dir"):
+        return
+    turn_dir = _turn_dir(config, trial, 0)
+    os.makedirs(turn_dir, exist_ok=True)
+    for image_idx, image in enumerate(visual_feedback_imgs):
+        name = "input_initial_agentview.png" if image_idx == 0 else "input_initial_wrist.png"
+        image.save(os.path.join(turn_dir, name))
 
 
 def _save_trial_video(
@@ -198,8 +266,8 @@ def _save_turn_snapshot(
     if not config["record_video"] or not config["output_dir"]:
         return
 
-    base_dir = _trial_video_dir(config, trial, info_step, reward)
-    suffix = f"turn_{turn_index:02d}"
+    base_dir = _turn_dir(config, trial, turn_index)
+    suffix = "execution"
 
     if hasattr(env, "get_video_frames_range"):
         frames = env.get_video_frames_range(frame_start, frame_end)
@@ -218,16 +286,52 @@ def _save_turn_snapshot(
         if state_img is not None:
             os.makedirs(base_dir, exist_ok=True)
             Image.fromarray(np.asarray(state_img)).save(
-                os.path.join(base_dir, f"state_turn_{turn_index:02d}.png")
+                os.path.join(base_dir, "state.png")
             )
         if config.get("use_wrist_camera") and hasattr(env, "render_wrist"):
             wrist_img = env.render_wrist()
             if wrist_img is not None:
                 Image.fromarray(np.asarray(wrist_img)).save(
-                    os.path.join(base_dir, f"state_turn_{turn_index:02d}_wrist.png")
+                    os.path.join(base_dir, "state_wrist.png")
                 )
     except Exception as exc:  # Diagnostics must not interrupt a trial.
         print(f"Warning: could not save turn {turn_index} state snapshot: {exc}")
+
+
+def _save_turn_execution_record(
+    config: dict[str, Any],
+    trial: int,
+    turn_index: int,
+    code: str,
+    info_step: dict[str, Any],
+    reward: float,
+    terminated: bool,
+    truncated: bool,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    """Persist one executed code block and its result under a stable trial directory."""
+    if not config.get("output_dir"):
+        return
+
+    turn_dir = _turn_dir(config, trial, turn_index)
+    os.makedirs(turn_dir, exist_ok=True)
+    record = {
+        "turn_index": turn_index,
+        "code": code,
+        "sandbox_rc": info_step.get("sandbox_rc"),
+        "reward": reward,
+        "task_completed": bool(info_step.get("task_completed", False)),
+        "terminated": terminated,
+        "truncated": truncated,
+        "stdout": info_step.get("stdout", ""),
+        "stderr": info_step.get("stderr", ""),
+        "model_generation": (metadata or {}).get("generation"),
+        "regenerated": bool((metadata or {}).get("regenerated", False)),
+    }
+    with open(os.path.join(turn_dir, "execution.json"), "w") as f:
+        json.dump(record, f, indent=2, default=str)
+    with open(os.path.join(turn_dir, "executed_code.py"), "w") as f:
+        f.write(code)
 
 
 def _save_turn_and_combined_videos(
@@ -241,9 +345,9 @@ def _save_turn_and_combined_videos(
     """Save per-turn videos and a combined video of all turns.
 
     Gets all frames from the environment (clearing the buffer), then writes:
-      - ``video_turn_00.mp4``, ``video_turn_01.mp4``, ... for each turn
-      - ``video_combined.mp4`` for the full trial
-      - If wrist camera is enabled: ``video_turn_00_wrist.mp4``, etc.
+      - ``turn_XX/video_execution.mp4`` for each turn
+      - ``video_combined.mp4`` at the trial root
+      - If wrist camera is enabled: ``turn_XX/video_execution_wrist.mp4``.
     """
     if not config["record_video"] or not config["output_dir"]:
         return
@@ -265,11 +369,11 @@ def _save_turn_and_combined_videos(
                 _write_video(frames, base_dir, suffix=f"combined_{key}")
         return
 
-    # Per-turn videos
+    # Per-turn videos live beside that turn's code, diagnostics, and result.
     for i, (start, end) in enumerate(turn_frame_ranges):
         turn_frames = all_frames[start:end]
         if turn_frames:
-            _write_video(turn_frames, base_dir, suffix=f"turn_{i:02d}")
+            _write_video(turn_frames, _turn_dir(config, trial, i), suffix="execution")
 
     # Combined video
     _write_video(all_frames, base_dir, suffix="combined")
@@ -281,7 +385,7 @@ def _save_turn_and_combined_videos(
             for i, (start, end) in enumerate(turn_frame_ranges):
                 wrist_turn = wrist_frames[start:end]
                 if wrist_turn:
-                    _write_video(wrist_turn, base_dir, suffix=f"turn_{i:02d}_wrist")
+                    _write_video(wrist_turn, _turn_dir(config, trial, i), suffix="execution_wrist")
             _write_video(wrist_frames, base_dir, suffix="combined_wrist")
 
 
@@ -548,15 +652,19 @@ def _query_initial_code(
     args: LaunchArgs,
     config: dict[str, Any],
     obs: dict[str, Any],
+    trial: int,
 ) -> tuple[str, str | None, dict | None]:
     """Query the model for the initial code generation.
 
     Returns:
         (raw_code, reasoning, ensemble_data)
     """
-    # Save the initial prompt
-    with open(os.path.join(config["output_dir"], "initial_prompt.txt"), "w") as f:
-        f.write(str(obs["full_prompt"]))
+    # Keep every model input next to the turn that consumes it.
+    if config.get("output_dir"):
+        turn_dir = _turn_dir(config, trial, 0)
+        os.makedirs(turn_dir, exist_ok=True)
+        with open(os.path.join(turn_dir, "model_prompt_initial.txt"), "w") as f:
+            f.write(_prompt_as_text(obs["full_prompt"]))
 
     ensemble_data = None
     if config["use_parallel_ensemble"]:
@@ -788,6 +896,7 @@ def _run_single_trial(
     visual_feedback_imgs, visual_feedback_base64_history, task_description = (
         _capture_initial_visual_feedback(env, obs, config, args, visual_differencing_args)
     )
+    _save_initial_turn_images(config, trial, visual_feedback_imgs)
 
     # Seed wrist base64 history with initial wrist image
     if use_wrist and wrist_base64_history is not None and hasattr(env, "render_wrist"):
@@ -802,14 +911,19 @@ def _run_single_trial(
             )
 
     # --- 3. Initial code generation ---
+    trial_dir = _trial_video_dir(config, trial, {}, 0.0)
+    initial_turn_dir = _turn_dir(config, trial, 0)
+    if config.get("output_dir"):
+        os.makedirs(trial_dir, exist_ok=True)
+        os.makedirs(initial_turn_dir, exist_ok=True)
     if config["use_oracle_code"]:
         raw_code = env.oracle_code
-        with open(os.path.join(config["output_dir"], "oracle_code.py"), "w") as f:
+        with open(os.path.join(initial_turn_dir, "oracle_code.py"), "w") as f:
             f.write(raw_code)
         reasoning = None
         ensemble_data = None
     else:
-        raw_code, reasoning, ensemble_data = _query_initial_code(args, config, obs)
+        raw_code, reasoning, ensemble_data = _query_initial_code(args, config, obs, trial)
     num_model_generations = 1
 
     # Initialize partial artifacts for timeout recovery
@@ -842,13 +956,15 @@ def _run_single_trial(
         "initial_prompt": copy.deepcopy(obs["full_prompt"]),
         "reasoning": reasoning if reasoning is not None else "",
     })
-    _save_model_code_round(config, trial, 0, "initial", initial_blocks)
+    _save_model_code_round(
+        config, trial, 0, "initial", initial_blocks, turn_index=0, raw_response=raw_code
+    )
 
-    with open(os.path.join(config["output_dir"], "all_responses.json"), "w") as f:
+    with open(os.path.join(initial_turn_dir, "responses_initial.json"), "w") as f:
         json.dump(all_responses, f)
 
     if args.debug:
-        with open(os.path.join(config["output_dir"], "code_init.txt"), "w") as f:
+        with open(os.path.join(initial_turn_dir, "model_code_initial_debug.py"), "w") as f:
             f.write("\n".join(initial_blocks))
 
     # --- 4. Execute code blocks (with optional multi-turn) ---
@@ -864,8 +980,14 @@ def _run_single_trial(
     )
 
     while code_block_idx < len(code_blocks) and code_block_idx <= MULTITURN_LIMIT:
+        turn_index = code_block_idx
         code = code_blocks[code_block_idx]
         code_block_idx += 1
+
+        # SAM3 and other optional API diagnostics from this program belong to
+        # the same turn directory as its code, logs, and video.
+        if config.get("output_dir"):
+            _set_api_debug_output_dir(env, _turn_dir(config, trial, turn_index))
 
         # Record frame index before step
         frame_start = env.get_video_frame_count() if recording_frames else 0
@@ -884,6 +1006,18 @@ def _run_single_trial(
                 "truncated": truncated,
             })
 
+        _save_turn_execution_record(
+            config,
+            trial,
+            turn_index,
+            code,
+            info_step,
+            reward,
+            terminated,
+            truncated,
+            metadata=code_block_metadata[turn_index],
+        )
+
         if recording_frames:
             _save_turn_snapshot(
                 env,
@@ -891,7 +1025,7 @@ def _run_single_trial(
                 trial,
                 info_step,
                 reward,
-                code_block_idx - 1,
+                turn_index,
                 frame_start,
                 frame_end,
             )
@@ -920,6 +1054,7 @@ def _run_single_trial(
                         frame_start, frame_end,
                     )
 
+            feedback_image_count = len(visual_feedback_imgs)
             decision, new_code, mt_reasoning, mt_ensemble, decision_prompt = _handle_multi_turn_step(
                 env, obs, args, config, visual_differencing_args,
                 multi_turn_prompt, code_blocks, code_block_idx, info_step,
@@ -930,6 +1065,12 @@ def _run_single_trial(
                 wrist_base64_history=wrist_base64_history,
             )
             num_model_generations += 1
+            feedback_image = (
+                visual_feedback_imgs[-1] if len(visual_feedback_imgs) > feedback_image_count else None
+            )
+            _save_turn_feedback(
+                config, trial, turn_index, decision_prompt, decision, mt_reasoning, feedback_image
+            )
 
             if mt_ensemble is not None:
                 mt_ensemble["regeneration"] = num_regenerations + 1
@@ -946,7 +1087,13 @@ def _run_single_trial(
                     "reasoning": mt_reasoning if mt_reasoning is not None else "",
                 })
                 _save_model_code_round(
-                    config, trial, num_regenerations + 1, "regenerate", new_blocks
+                    config,
+                    trial,
+                    num_regenerations + 1,
+                    "regenerate",
+                    new_blocks,
+                    turn_index=code_block_idx,
+                    raw_response=new_code,
                 )
                 del code_blocks[code_block_idx:]
                 del code_block_metadata[code_block_idx:]
@@ -981,6 +1128,8 @@ def _run_single_trial(
             info_step.get("task_completed", False), final_code, raw_code,
             all_responses, ["-" * 100, "Generated program:", final_code],
             visual_feedback_imgs,
+            artifact_label="after_execution",
+            artifact_turn_index=turn_index,
         )
 
         # Only save intermediate video if NOT doing per-turn saving

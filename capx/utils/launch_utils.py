@@ -119,7 +119,7 @@ def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
         "total_trials": args.total_trials
         if args.total_trials is not None
         else configs_dict.get("trials", 10),
-        "seed": args.seed,
+        "seed": args.seed if args.seed is not None else configs_dict.get("seed", None),
         "num_workers": args.num_workers
         if args.num_workers is not None
         else configs_dict.get("num_workers", 1),
@@ -387,29 +387,40 @@ def _save_trial_artifacts(
     visual_feedback_imgs: list[Image.Image],
     ensemble_data: dict[str, str] | None = None,
     multiturn_ensemble_data: list[dict[str, str]] | None = None,
+    artifact_label: str = "final",
+    artifact_turn_index: int | None = None,
 ) -> str | None:
-    """Save trial artifacts (code, logs, images) to the output directory.
+    """Save final aggregate artifacts or one turn's program-state snapshot.
 
     Returns:
         Path to the saved code file, or None if output_dir is not set.
     """
     if not config["output_dir"]:
         return None
-    trial_dir = (
-        Path(config["output_dir"])
-        / f"trial_{trial:02d}_sandboxrc_{sandbox_rc}_reward_{reward:.3f}_taskcompleted_{int(task_completed)}"
-    )
+    trial_dir = Path(config["output_dir"]) / f"trial_{trial:02d}"
     trial_dir.mkdir(parents=True, exist_ok=True)
 
-    code_path_obj = trial_dir / "code.py"
+    is_final = artifact_label == "final"
+    if is_final:
+        artifact_dir = trial_dir
+        code_name = "code.py"
+        responses_name = "all_responses.json"
+        summary_name = "summary.txt"
+    else:
+        if artifact_turn_index is None:
+            raise ValueError("artifact_turn_index is required for non-final trial artifacts")
+        artifact_dir = trial_dir / f"turn_{artifact_turn_index:02d}"
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        code_name = "program_state_after_execution.py"
+        responses_name = "responses_after_execution.json"
+        summary_name = "summary_after_execution.txt"
+
+    code_path_obj = artifact_dir / code_name
     code_path_obj.write_text(final_code)
     code_path = str(code_path_obj)
 
-    if raw_code:
-        (trial_dir / "raw_response.sh").write_text(raw_code)
-
-    (trial_dir / "all_responses.json").write_text(json.dumps(all_responses, indent=2))
-    (trial_dir / "summary.txt").write_text("\n".join(log_lines))
+    (artifact_dir / responses_name).write_text(json.dumps(all_responses, indent=2))
+    (artifact_dir / summary_name).write_text("\n".join(log_lines))
 
     # Save initial ensemble data if provided
     if ensemble_data:
@@ -430,33 +441,6 @@ def _save_trial_artifacts(
                 (trial_dir / f"ensemble_synthesis_regen_{regen_num:02d}.txt").write_text(
                     entry["ensemble_synthesis_txt"]
                 )
-
-    i = 0
-    (trial_dir / "prompts_and_responses").mkdir(parents=True, exist_ok=True)
-    for response in all_responses:
-        if "task_seg_description" in response:
-            (trial_dir / "prompts_and_responses" / "task_seg_description.txt").write_text(response["task_seg_description"])
-        if "task_seg_prompt" in response:
-            (trial_dir / "prompts_and_responses" / "task_seg_prompt.txt").write_text(str(response["task_seg_prompt"]))
-        if "initial_prompt" in response:
-            try:
-                initial_prompt_content = response["initial_prompt"][-1]["content"][0]["text"]
-                if isinstance(initial_prompt_content, list):
-                    initial_prompt_content = "\n".join(map(str, initial_prompt_content))
-                (trial_dir / "prompts_and_responses" / "initial_prompt.txt").write_text(str(initial_prompt_content))
-            except Exception as e:
-                print(f"Error saving initial_prompt: {e}")
-        if "multi_turn_prompt" in response and response["multi_turn_prompt"] is not None:
-            try:
-                multi_turn_prompt_content = response["multi_turn_prompt"][-1]["content"][0]["text"]
-                if isinstance(multi_turn_prompt_content, list):
-                    multi_turn_prompt_content = "\n".join(map(str, multi_turn_prompt_content))
-                (trial_dir / "prompts_and_responses" / f"multi_turn_prompt_{i:02d}.txt").write_text(str(multi_turn_prompt_content))
-            except Exception as e:
-                print(f"Error saving multi_turn_prompt_{i}: {e}")
-            i += 1
-    for i, img in enumerate(visual_feedback_imgs):
-        img.save(trial_dir / f"visual_feedback_{i:02d}.png")
 
     return code_path
 

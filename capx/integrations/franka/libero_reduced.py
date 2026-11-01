@@ -1,3 +1,4 @@
+import json
 import logging
 import pathlib
 import time
@@ -66,6 +67,8 @@ class FrankaLiberoApiReduced(ApiBase):
         self.camera_name = "agentview"
         self.wrist_camera_name = "robot0_eye_in_hand"
         self.cfg = None
+        self._debug_output_dir: pathlib.Path | None = None
+        self._sam3_point_debug_counter = 0
 
         # JIT warmup: trigger JAX compilation with a dummy IK call
         try:
@@ -121,6 +124,88 @@ class FrankaLiberoApiReduced(ApiBase):
         obs[self.wrist_camera_name]["images"]["depth"] = obs[self.wrist_camera_name]["images"]["depth"].squeeze(-1)
         return obs
 
+    def set_debug_output_dir(self, output_dir: str | pathlib.Path | None) -> None:
+        """Set the per-trial directory used for automatic diagnostic artifacts.
+
+        This is an internal runner hook, not an API exposed to the coding agent.
+        """
+        self._debug_output_dir = pathlib.Path(output_dir) if output_dir else None
+        self._sam3_point_debug_counter = 0
+
+    def _save_sam3_point_debug(
+        self,
+        rgb: np.ndarray,
+        point_coords: tuple[float, float],
+        results: list[dict[str, Any]],
+    ) -> None:
+        """Save overlays for every SAM3 point-prompt result when diagnostics are enabled."""
+        if self._debug_output_dir is None:
+            return
+
+        debug_dir = self._debug_output_dir / "sam3_segments"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        call_idx = self._sam3_point_debug_counter
+        self._sam3_point_debug_counter += 1
+
+        rgb_array = np.asarray(rgb, dtype=np.uint8)
+        if rgb_array.ndim != 3 or rgb_array.shape[2] < 3:
+            logger.warning("Skipping SAM3 visualization for invalid RGB shape %s", rgb_array.shape)
+            return
+
+        point_x, point_y = (int(round(point_coords[0])), int(round(point_coords[1])))
+        metadata: dict[str, Any] = {
+            "call_index": call_idx,
+            "point_coords": [float(point_coords[0]), float(point_coords[1])],
+            "image_shape": list(rgb_array.shape),
+            "candidates": [],
+        }
+        palette = np.array(
+            [[255, 70, 70], [60, 200, 90], [70, 130, 255], [255, 190, 50], [205, 80, 220]],
+            dtype=np.float32,
+        )
+
+        combined = rgb_array.astype(np.float32).copy()
+        valid_masks: list[tuple[int, np.ndarray, float]] = []
+        for candidate_idx, result in enumerate(results):
+            mask = np.asarray(result.get("mask", []), dtype=bool)
+            score = float(result.get("score", 0.0))
+            if mask.shape != rgb_array.shape[:2]:
+                metadata["candidates"].append(
+                    {"index": candidate_idx, "score": score, "valid": False, "mask_shape": list(mask.shape)}
+                )
+                continue
+
+            area = int(mask.sum())
+            metadata["candidates"].append(
+                {"index": candidate_idx, "score": score, "valid": True, "area_pixels": area}
+            )
+            valid_masks.append((candidate_idx, mask, score))
+            color = palette[candidate_idx % len(palette)]
+            combined[mask] = 0.58 * combined[mask] + 0.42 * color
+
+            candidate_image = rgb_array.astype(np.float32).copy()
+            candidate_image[mask] = 0.52 * candidate_image[mask] + 0.48 * color
+            candidate_pil = Image.fromarray(candidate_image.astype(np.uint8))
+            candidate_draw = ImageDraw.Draw(candidate_pil)
+            candidate_draw.ellipse(
+                (point_x - 6, point_y - 6, point_x + 6, point_y + 6),
+                outline=(255, 255, 255), width=2,
+            )
+            candidate_draw.text((8, 8), f"candidate {candidate_idx}, score={score:.3f}, area={area}", fill=(255, 255, 255))
+            candidate_pil.save(debug_dir / f"sam3_point_{call_idx:03d}_candidate_{candidate_idx:02d}.png")
+
+        combined_pil = Image.fromarray(combined.astype(np.uint8))
+        combined_draw = ImageDraw.Draw(combined_pil)
+        combined_draw.ellipse(
+            (point_x - 7, point_y - 7, point_x + 7, point_y + 7),
+            outline=(255, 255, 255), width=2,
+        )
+        combined_draw.line((point_x - 10, point_y, point_x + 10, point_y), fill=(255, 255, 255), width=1)
+        combined_draw.line((point_x, point_y - 10, point_x, point_y + 10), fill=(255, 255, 255), width=1)
+        combined_draw.text((8, 8), f"SAM3 point ({point_x}, {point_y}), {len(valid_masks)} valid candidates", fill=(255, 255, 255))
+        combined_pil.save(debug_dir / f"sam3_point_{call_idx:03d}_all_candidates.png")
+        (debug_dir / f"sam3_point_{call_idx:03d}.json").write_text(json.dumps(metadata, indent=2))
+
 
     def segment_sam3_point_prompt(
         self,
@@ -147,7 +232,9 @@ class FrankaLiberoApiReduced(ApiBase):
             >>> rgb = obs["agentview"]["images"]["rgb"]
             >>> masks = segment_sam3_point_prompt(rgb, (100, 100))
         """
-        return self.sam3_point_prompt_fn(Image.fromarray(rgb), point_coords)
+        results = self.sam3_point_prompt_fn(Image.fromarray(rgb), point_coords)
+        self._save_sam3_point_debug(rgb, point_coords, results)
+        return results
 
     def segment_sam3_text_prompt(
         self,

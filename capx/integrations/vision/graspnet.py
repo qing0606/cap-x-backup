@@ -14,6 +14,21 @@ import viser.transforms as vtf
 
 # Service Configuration
 SERVICE_URL = os.environ.get("GRASPNET_SERVICE_URL", "http://127.0.0.1:8115")
+LOCAL_SERVICE_TIMEOUT_SECONDS = 120.0
+
+
+def _post_to_graspnet(path: str, payload: dict[str, Any]) -> requests.Response:
+    """POST to the loopback GraspNet service without inheriting HTTP proxies."""
+    # Cluster environments often set HTTP_PROXY to a local forwarding port.
+    # A request for 127.0.0.1 must never traverse that proxy: it can deadlock
+    # while the FastAPI service is running in the same evaluation process.
+    with requests.Session() as session:
+        session.trust_env = False
+        return session.post(
+            f"{SERVICE_URL}{path}",
+            json=payload,
+            timeout=LOCAL_SERVICE_TIMEOUT_SECONDS,
+        )
 
 
 def _depth_to_pointcloud(depth: np.ndarray, K: np.ndarray) -> np.ndarray:
@@ -160,7 +175,7 @@ def init_contact_graspnet(device: str = "cuda", checkpoint_path: str | None = No
 
         try:
             # start_time = time.time()
-            resp = requests.post(f"{SERVICE_URL}/plan", json=payload)
+            resp = _post_to_graspnet("/plan", payload)
             resp.raise_for_status()
             data = resp.json()
             # end_time = time.time()
@@ -201,7 +216,7 @@ def init_contact_graspnet_point_clouds() -> Any:
         }
 
         try:
-            resp = requests.post(f"{SERVICE_URL}/plan_point_clouds", json=payload)
+            resp = _post_to_graspnet("/plan_point_clouds", payload)
             resp.raise_for_status()
             data = resp.json()
         except requests.RequestException as e:
