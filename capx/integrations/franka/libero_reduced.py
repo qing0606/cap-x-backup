@@ -70,6 +70,7 @@ class FrankaLiberoApiReduced(ApiBase):
         self._debug_output_dir: pathlib.Path | None = None
         self._sam3_point_debug_counter = 0
         self._execution_trace: list[dict[str, Any]] = []
+        self._point_coordinate_mode = "native"
 
         # JIT warmup: trigger JAX compilation with a dummy IK call
         try:
@@ -99,6 +100,31 @@ class FrankaLiberoApiReduced(ApiBase):
         # fns["plan_with_grasped_object"] = self.plan_with_grasped_object
         # fns["execute_joint_trajectory"] = self.execute_joint_trajectory
         return fns
+
+    def set_point_coordinate_mode(self, mode: str) -> None:
+        """Configure the hidden coordinate adapter for SAM3 point prompts."""
+        if mode not in {"native", "0to1000"}:
+            raise ValueError(f"Unsupported SAM3 point coordinate mode: {mode!r}")
+        self._point_coordinate_mode = mode
+
+    def _sam3_point_to_native_pixels(
+        self, rgb: np.ndarray, point_coords: tuple[float, float]
+    ) -> tuple[float, float]:
+        """Map the configured model-facing point convention to image pixels."""
+        point_x, point_y = float(point_coords[0]), float(point_coords[1])
+        if self._point_coordinate_mode == "native":
+            return point_x, point_y
+
+        height, width = rgb.shape[:2]
+        if not (0.0 <= point_x <= 1000.0 and 0.0 <= point_y <= 1000.0):
+            raise ValueError(
+                "0--1000 SAM3 point coordinates must lie in [0, 1000], got "
+                f"({point_x}, {point_y})"
+            )
+        return (
+            point_x * (width - 1) / 1000.0,
+            point_y * (height - 1) / 1000.0,
+        )
 
 
     def get_observation(self) -> dict[str, Any]:
@@ -236,7 +262,9 @@ class FrankaLiberoApiReduced(ApiBase):
             rgb:
                 RGB image array of shape (H, W, 3), dtype uint8.
             point_coords:
-                (x, y) pixel coordinates of the point prompt.
+                `(x, y)` coordinates in the convention specified by the task
+                prompt. Pass them directly; do not perform coordinate conversion
+                in generated code.
 
         Returns:
             masks:
@@ -251,8 +279,9 @@ class FrankaLiberoApiReduced(ApiBase):
             >>> masks = segment_sam3_point_prompt(rgb, (100, 100))
         """
         try:
-            results = self.sam3_point_prompt_fn(Image.fromarray(rgb), point_coords)
-            self._save_sam3_point_debug(rgb, point_coords, results)
+            native_point_coords = self._sam3_point_to_native_pixels(rgb, point_coords)
+            results = self.sam3_point_prompt_fn(Image.fromarray(rgb), native_point_coords)
+            self._save_sam3_point_debug(rgb, native_point_coords, results)
             candidates = [
                 {
                     "score": round(float(result.get("score", 0.0)), 4),
@@ -264,7 +293,9 @@ class FrankaLiberoApiReduced(ApiBase):
                 "segment_sam3_point_prompt",
                 "perception",
                 "ok",
-                point_xy=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
+                point_input=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
+                point_coordinate_mode=self._point_coordinate_mode,
+                point_xy=[round(native_point_coords[0], 2), round(native_point_coords[1], 2)],
                 candidate_count=len(results),
                 candidates=candidates,
             )
@@ -274,7 +305,8 @@ class FrankaLiberoApiReduced(ApiBase):
                 "segment_sam3_point_prompt",
                 "perception",
                 "error",
-                point_xy=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
+                point_input=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
+                point_coordinate_mode=self._point_coordinate_mode,
                 error_type=type(exc).__name__,
                 error=str(exc),
             )

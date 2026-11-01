@@ -119,6 +119,9 @@ def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
         "total_trials": args.total_trials
         if args.total_trials is not None
         else configs_dict.get("trials", 10),
+        "max_model_generations": args.max_model_generations
+        if args.max_model_generations is not None
+        else configs_dict.get("max_model_generations", None),
         "seed": args.seed if args.seed is not None else configs_dict.get("seed", None),
         "num_workers": args.num_workers
         if args.num_workers is not None

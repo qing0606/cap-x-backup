@@ -15,26 +15,7 @@ uv run --no-sync --active capx/serving/openrouter_server.py \
     --base-url "https://dashscope.aliyuncs.com/compatible-mode/v1" \
     --host 127.0.0.1 --port 8110
 
-# ---- 终端 2：运行 1 个 LIBERO Spatial trial（无 Web UI）----
-cd /home/fankeqing/projects/cap-x
-source .venv-libero/bin/activate
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
-export no_proxy="$NO_PROXY"
-export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
-
-uv run --no-sync --active capx/envs/launch.py \
-    --config-path env_configs/libero/franka_libero_spatial_0_reduced_qwen.yaml \
-    --model qwen3.8-max \
-    --server-url http://127.0.0.1:8110/chat/completions \
-    --temperature 0.2 \
-    --max-tokens 8192 \
-
-# 输出会写入 outputs/franka_libero_spatial_0_reduced_qwen/。
-# 批量实验时，可覆盖 --total-trials、--num-workers、--seed 和 --output-dir。
-
-# ---- 终端 2：运行 3 类交互 Qwen Pilot（顺序执行，共 6 个 episode）----
-# 基础抓取放置、开抽屉、开炉灶；每个任务固定 2 个 seed（trial 0、1），
-# 每个 episode 最多 3 次模型生成。
+# ---- 终端 2：运行 3 类交互 Qwen Pilot----
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
@@ -51,12 +32,11 @@ do
         --server-url http://127.0.0.1:8110/chat/completions \
         --temperature 0.2 \
         --max-tokens 8192 \
-        --total-trials 1 \
-        --seed 0 \
+        --total-trials 1 --seed 0 --max-model-generations 1 \
         --debug True
 done
 
-
+#  测试选点
 .venv-libero/bin/python scripts/probe_qwen_point_prompt_variants.py \
     --image outputs/qwen3.8-max/spatial_0/trial_00/turn_00/input_initial_agentview.png \
     --task "Place the black bowl that is between the plate and the ramekin on the plate."

@@ -94,6 +94,9 @@ class LaunchArgs:
     total_trials: int | None = None
     """Total number of trials to run. Overrides the value in the YAML config."""
 
+    max_model_generations: int | None = None
+    """Maximum model responses per trial. Overrides ``max_model_generations`` in the YAML config."""
+
     seed: int | None = None
     """First environment seed / trial id. Runs ``total_trials`` consecutive seeds."""
 

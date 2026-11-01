@@ -9,6 +9,9 @@ env:
       suite_name: libero_goal
       task_id: 0
     privileged: false
+    # Experimental visual grounding with a model-facing 0--1000 SAM3 point grid.
+    visual_point_grounding_prompt: true
+    sam3_point_coordinate_mode: 0to1000
     apis: [FrankaLiberoApiReduced]
     prompt: |
       You are controlling a Franka Emika robot with API described below.

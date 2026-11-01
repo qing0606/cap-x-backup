@@ -1037,7 +1037,12 @@ def _run_single_trial(
     num_finishes = 0
     # Includes the initial response. A value of 3 means: initial code plus at
     # most two feedback-driven model responses.
-    max_model_generations = int(config.get("max_model_generations", MULTITURN_LIMIT + 1))
+    configured_max_model_generations = config.get(
+        "max_model_generations", MULTITURN_LIMIT + 1
+    )
+    if configured_max_model_generations is None:
+        configured_max_model_generations = MULTITURN_LIMIT + 1
+    max_model_generations = int(configured_max_model_generations)
     if max_model_generations < 1:
         raise ValueError("max_model_generations must be at least 1")
     num_model_generations = 0
