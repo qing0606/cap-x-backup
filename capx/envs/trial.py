@@ -224,7 +224,9 @@ def _format_environment_feedback(
                 "truncated": bool(truncated),
             },
             "robot_final_state": robot,
-            "api_trace": info_step.get("api_trace", []),
+            # Keep the full, raw trace in execution.json. The model only needs
+            # a compact causal summary of API behaviour for regeneration.
+            "api_trace": _compact_api_trace_for_model(info_step.get("api_trace", [])),
             "attempt_summary": _summarize_attempt(turn_index, info_step),
         },
         indent=2,
@@ -232,23 +234,112 @@ def _format_environment_feedback(
     )
 
 
+def _compact_api_trace_for_model(trace: list[dict[str, Any]]) -> dict[str, Any]:
+    """Return factual, low-token API feedback for the next model turn.
+
+    Successful perception and grasp calls retain their useful parameters. Other
+    successful calls are counted, while every failing call retains the inputs
+    that are useful for correcting the program. This deliberately does *not*
+    infer whether a SAM3 mask is the semantically correct object.
+    """
+    events: list[dict[str, Any]] = []
+    successful_call_counts: dict[str, int] = {}
+
+    for event_id, event in enumerate(trace, start=1):
+        api = str(event.get("api", "unknown"))
+        status = str(event.get("status", "unknown"))
+        stage = str(event.get("stage", "unknown"))
+
+        if status == "ok" and api not in {
+            "segment_sam3_point_prompt",
+            "plan_grasp",
+        }:
+            successful_call_counts[api] = successful_call_counts.get(api, 0) + 1
+            continue
+
+        compact: dict[str, Any] = {
+            "id": event_id,
+            "api": api,
+            "stage": stage,
+            "status": status,
+        }
+
+        if api == "segment_sam3_point_prompt":
+            compact.update(
+                {
+                    "point_input": event.get("point_input"),
+                    "point_coordinate_mode": event.get("point_coordinate_mode"),
+                    "point_pixel": event.get("point_xy"),
+                }
+            )
+            if status == "ok":
+                candidates = event.get("candidates") or []
+                top = max(candidates, key=lambda candidate: candidate.get("score", float("-inf")), default={})
+                compact.update(
+                    {
+                        "mask_candidates": event.get("candidate_count", 0),
+                        "top_score": top.get("score"),
+                        "top_mask_area": top.get("area_pixels"),
+                        "target_verification": "unavailable",
+                    }
+                )
+        elif api == "plan_grasp":
+            compact.update(
+                {
+                    "candidate_count": event.get("candidate_count"),
+                    "top_score": event.get("top_score"),
+                    "mask_pixels": event.get("mask_pixels"),
+                    "z_range": event.get("z_range"),
+                }
+            )
+        elif api == "solve_ik":
+            compact.update(
+                {
+                    "target_position": event.get("target_position"),
+                    "target_quaternion_wxyz": event.get("target_quaternion_wxyz"),
+                    "orientation": event.get("orientation"),
+                }
+            )
+        elif api == "move_to_joints" and status == "error":
+            compact["target_joints"] = event.get("target_joints")
+
+        if status == "error":
+            compact.update(
+                {
+                    "error_type": event.get("error_type", "unknown"),
+                    "error": event.get("error", ""),
+                }
+            )
+        events.append({key: value for key, value in compact.items() if value is not None})
+
+    return {
+        "events": events,
+        "successful_call_counts": successful_call_counts,
+    }
+
+
+def _compact_console_text(text: Any, max_chars: int = 1600) -> str:
+    """Keep raw console logs on disk but avoid flooding the next prompt."""
+    content = str(text or "")
+    if len(content) <= max_chars:
+        return content
+    return f"[truncated; showing final {max_chars} characters]\n{content[-max_chars:]}"
+
+
 def _summarize_attempt(turn_index: int, info_step: dict[str, Any]) -> dict[str, Any]:
     """Summarise one attempt without inferring object state or task semantics."""
     trace = info_step.get("api_trace", [])
     errors = [event for event in trace if event.get("status") == "error"]
+    successful_call_counts: dict[str, int] = {}
+    for event in trace:
+        if event.get("status") == "ok":
+            api = str(event.get("api", "unknown"))
+            successful_call_counts[api] = successful_call_counts.get(api, 0) + 1
+
     summary: dict[str, Any] = {
         "attempt": turn_index + 1,
         "sandbox_rc": info_step.get("sandbox_rc"),
-        "api_calls": [
-            {
-                "api": event.get("api"),
-                "stage": event.get("stage"),
-                "status": event.get("status"),
-                "candidate_count": event.get("candidate_count"),
-                "orientation": event.get("orientation"),
-            }
-            for event in trace
-        ],
+        "successful_call_counts": successful_call_counts,
     }
     if errors:
         error = errors[-1]
@@ -896,8 +987,8 @@ def _handle_multi_turn_step(
         executed_code = "\n".join(code_blocks[:code_block_idx])
     complete_multi_turn_prompt = multi_turn_prompt.format(
         executed_code=executed_code,
-        console_stdout=info_step["stdout"],
-        console_stderr=info_step["stderr"],
+        console_stdout=_compact_console_text(info_step["stdout"]),
+        console_stderr=_compact_console_text(info_step["stderr"]),
         environment_feedback=_format_environment_feedback(
             obs, info_step, code_block_idx - 1, terminated, truncated, config
         ),

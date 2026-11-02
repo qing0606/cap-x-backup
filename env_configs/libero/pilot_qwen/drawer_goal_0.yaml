@@ -40,11 +40,19 @@ env:
       ```json
       {attempt_history}
       ```
+      The reported failure stage indicates where execution failed, not necessarily
+      the root cause. When revising the program, consider whether earlier target
+      selection, segmentation, geometric reasoning, or planning decisions
+      contributed to the failure.
       If you choose `REGENERATE`, the simulator will reset to the exact same
       initial state (same trial seed) before your program runs. Return one
       complete standalone replacement program: include every observation,
       perception, motion, and gripper action required for the goal. Do not
       return a patch, continuation, or only the missing tail of the program.
+      When returning `REGENERATE`, begin the Python program with at most these
+      two factual comments: `# Observed issue: ...` and `# Revision: ...`.
+      State only the observed failure and the concrete change in this program;
+      do not include extended reasoning.
       Respond with exactly one of:
       - `REGENERATE` followed immediately by new Python code in a fenced code block.
       - `FINISH` if the task appears complete.

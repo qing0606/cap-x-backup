@@ -483,7 +483,11 @@ class FrankaLiberoApiReduced(ApiBase):
         if len(grasp_sample) == 0:
             self._trace_api(
                 "plan_grasp", "grasp_planning", "error",
-                error_type="NoCandidates", error="No grasp candidates found", candidate_count=0,
+                error_type="NoCandidates",
+                error="No grasp candidates found",
+                candidate_count=0,
+                mask_pixels=int((segmentation > 0).sum()),
+                z_range=[z_min, z_max],
             )
             raise AssertionError("No grasp candidates found")
 
@@ -581,6 +585,7 @@ class FrankaLiberoApiReduced(ApiBase):
                 self._trace_api(
                     "solve_ik", "ik", "ok",
                     target_position=np.round(pos, 4).tolist(),
+                    target_quaternion_wxyz=np.round(quat_wxyz, 4).tolist(),
                     orientation=label,
                 )
                 return joints
@@ -592,6 +597,7 @@ class FrankaLiberoApiReduced(ApiBase):
         self._trace_api(
             "solve_ik", "ik", "error",
             target_position=np.round(pos, 4).tolist(),
+            target_quaternion_wxyz=np.round(quat_wxyz, 4).tolist(),
             error_type="IKFailure", error=error,
         )
         raise RuntimeError(error)
@@ -620,6 +626,7 @@ class FrankaLiberoApiReduced(ApiBase):
         except Exception as exc:
             self._trace_api(
                 "move_to_joints", "motion_execution", "error",
+                target_joints=np.round(joints, 4).tolist(),
                 error_type=type(exc).__name__, error=str(exc),
             )
             raise

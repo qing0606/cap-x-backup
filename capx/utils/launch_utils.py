@@ -161,6 +161,16 @@ def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
         if getattr(args, "web_ui_port", None) is not None
         else configs_dict.get("web_ui_port", 8200),
         "save_multiturn_prompts": configs_dict.get("save_multiturn_prompts", False),
+        # Multi-turn execution controls are YAML-level experiment settings.
+        # They must be forwarded explicitly because the runner only receives
+        # this merged config, rather than the full YAML dictionary.
+        "reset_before_regeneration": configs_dict.get("reset_before_regeneration", False),
+        "structured_environment_feedback": configs_dict.get(
+            "structured_environment_feedback", False
+        ),
+        "save_aggregate_code_and_video": configs_dict.get(
+            "save_aggregate_code_and_video", True
+        ),
     }
 
     return env_factory, merged_config, api_servers

@@ -44,6 +44,10 @@ VLM_MODELS = [
     # QwenCloud's Qwen3.8 Max accepts image_url content through its
     # OpenAI-compatible endpoint, so allow CaP-X visual feedback for it.
     "qwen3.8-max",
+    # Local vLLM deployments use these stable served-model names. Keep them
+    # in the VLM allowlist so CaP-X includes the agentview and wrist images.
+    "qwen3-vl-4b-local",
+    "qwen3-vl-8b-local",
     "moonshotai/kimi-k2",
 ]
 CLAUDE_MODELS = ["anthropic/claude-opus-4-5", "anthropic/claude-haiku-4-5"]
