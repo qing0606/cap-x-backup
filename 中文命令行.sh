@@ -93,7 +93,43 @@ do
         --temperature 0.2 \
         --max-tokens 8192 \
         --total-trials 2 --seed 0 --max-model-generations 5 \
-        --output-dir ./outputs/qwen3-vl-4b \
         --debug True
 done
 
+# ---- 终端 1：启动本地 Qwen3-VL-8B 服务（保持该终端运行）----
+cd /home/fankeqing/projects/cap-x
+source .venv-qwen3vl/bin/activate
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+# 避开这台机器上 FlashInfer 的 CUDA JIT 兼容问题
+export VLLM_USE_FLASHINFER_SAMPLER=0
+CUDA_VISIBLE_DEVICES=0 vllm serve \
+    /home/fankeqing/models/Qwen3-VL-8B-Instruct \
+    --served-model-name qwen3-vl-8b-local \
+    --host 127.0.0.1 --port 8000 \
+    --dtype bfloat16 \
+    --gpu-memory-utilization 0.90 \
+    --max-model-len 16384 \
+    --max-num-seqs 1 \
+    --limit-mm-per-prompt '{"image": 4}'
+
+# ---- 终端 2：运行三个任务（每任务 2 个 seed，最多 5 次生成）----
+cd /home/fankeqing/projects/cap-x
+source .venv-libero/bin/activate
+export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
+for config in \
+    env_configs/libero/pilot_qwen/spatial_0.yaml \
+    env_configs/libero/pilot_qwen/drawer_goal_0.yaml \
+    env_configs/libero/pilot_qwen/stove_goal_7.yaml
+do
+    CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
+        --config-path "$config" \
+        --model qwen3-vl-8b-local \
+        --server-url http://127.0.0.1:8000/v1/chat/completions \
+        --temperature 0.2 \
+        --max-tokens 8192 \
+        --total-trials 2 --seed 0 --max-model-generations 5 \
+        --debug True
+done
