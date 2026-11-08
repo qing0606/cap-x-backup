@@ -1,0 +1,10 @@
+# Common SFT collection settings. Each launch gets a unique timestamped run
+# directory, while the task language remains loaded from official LIBERO BDDL.
+_base_: ../base.yaml
+
+sft_collection:
+  root_dir: ./outputs/sft_collections/libero_v0
+
+# Initial SFT collection prioritizes obtaining a successful teacher program:
+# initial generation plus up to four feedback-driven replacement programs.
+max_model_generations: 5

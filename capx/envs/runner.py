@@ -11,6 +11,7 @@ import functools
 import os
 import signal
 import sys
+from datetime import datetime
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -100,7 +101,12 @@ def _stop_api_servers(server_procs: list) -> None:
 # Output directory setup
 # ---------------------------------------------------------------------------
 
-def _setup_output_dir(args, config: dict[str, Any]) -> None:
+def _safe_path_component(value: object) -> str:
+    """Convert a model or user label to one portable path component."""
+    return str(value).replace("/", "_").replace(" ", "_")
+
+
+def _setup_output_dir(args, config: dict[str, Any], env_factory: dict[str, Any]) -> None:
     """Create and normalize the output directory path.
 
     Inserts the model name into the output path so that results from
@@ -108,6 +114,42 @@ def _setup_output_dir(args, config: dict[str, Any]) -> None:
     """
     if args.use_oracle_code:
         args.model = "oracle"
+    sft_collection = config.get("sft_collection")
+    if sft_collection:
+        if not isinstance(sft_collection, dict):
+            raise TypeError("sft_collection must be a mapping when enabled")
+        try:
+            low_level = env_factory["cfg"]["low_level"]
+            suite_name = str(low_level["suite_name"])
+            task_id = int(low_level["task_id"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "SFT collection requires env.cfg.low_level.suite_name and task_id"
+            ) from exc
+
+        root_dir = args.output_dir or sft_collection.get("root_dir")
+        if not root_dir:
+            raise ValueError("sft_collection requires root_dir or --output-dir")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        run_prefix = _safe_path_component(args.sft_run_label) if args.sft_run_label else ""
+        run_id = "__".join(
+            part for part in (run_prefix, timestamp, f"pid{os.getpid()}") if part
+        )
+        output_dir = (
+            Path(root_dir)
+            / _safe_path_component(suite_name)
+            / f"task_{task_id:02d}"
+        )
+        output_dir.mkdir(parents=True, exist_ok=True)
+        config["output_dir"] = str(output_dir)
+        config["sft_collection"] = True
+        config["sft_run_id"] = run_id
+        config["sft_run_dir_name"] = f"run_{run_id}"
+        config["sft_summary_dir"] = str(
+            output_dir / "_run_summaries" / config["sft_run_dir_name"]
+        )
+        return
+
     if config["output_dir"]:
         if getattr(args, "output_tag", None):
             # Evaluation wrappers can provide a compact, human-readable label
@@ -141,10 +183,10 @@ def _run_headless_trials(
         print("No trials requested; exiting.")
         return
 
+    _setup_output_dir(args, config, env_factory)
+
     if config["record_video"] and not config["output_dir"]:
         raise ValueError("record_video requires --output-dir to save generated videos")
-
-    _setup_output_dir(args, config)
 
     # Determine which trials to run (supports resume)
     if config.get("seed") is not None:
@@ -174,8 +216,9 @@ def _run_headless_trials(
     _print_and_save_summary(summaries, args, config, start_time)
 
     # Write completion flag
-    os.makedirs(os.path.join(config["output_dir"], "aaa_done_flag"), exist_ok=True)
-    with open(os.path.join(config["output_dir"], "aaa_done_flag", "aaa_done_flag.txt"), "w") as f:
+    completion_dir = config.get("sft_summary_dir") or config["output_dir"]
+    os.makedirs(os.path.join(completion_dir, "aaa_done_flag"), exist_ok=True)
+    with open(os.path.join(completion_dir, "aaa_done_flag", "aaa_done_flag.txt"), "w") as f:
         f.write("1")
 
 

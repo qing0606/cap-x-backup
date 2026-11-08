@@ -8,6 +8,7 @@ nvidia-smi
 tmux new -s visual
 tmux attach -t visual
 tmux attach -t qwen3-8
+tmux attach -t gpt
 
 # ============================================================================
 # 1. 模型服务端
@@ -22,14 +23,26 @@ uv run --no-sync --active capx/serving/openrouter_server.py \
     --base-url "https://dashscope.aliyuncs.com/compatible-mode/v1" \
     --host 127.0.0.1 --port 8110
 
-# 1.2 本地 Qwen3-VL-8B：visual 感知服务或本地 CaP 模型（端口 8000）
+# 1.2 GPT-6.1 Sol：ChatAnywhere 本地代理（端口 8111）
+# 独立于 Qwen 3.8 Max 的 8110；密钥只保存在项目外的私有环境文件中。
+cd /home/fankeqing/projects/cap-x
+source .venv-libero/bin/activate
+source /home/fankeqing/.config/cap-x/chatanywhere.env
+export NO_PROXY="127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+uv run --no-sync --active capx/serving/openrouter_server.py \
+    --api-key "$CHATANYWHERE_API_KEY" \
+    --base-url "https://api.chatanywhere.tech/v1" \
+    --host 127.0.0.1 --port 8111
+
+# 1.3 本地 Qwen3-VL-8B：visual 感知服务或本地 CaP 模型（端口 8000）
 # 推荐：GPU 0 用于该模型，GPU 3 用于 LIBERO / SAM3 / GraspNet。
 cd /home/fankeqing/projects/cap-x
 source .venv-qwen3vl/bin/activate
 export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="$NO_PROXY"
 export VLLM_USE_FLASHINFER_SAMPLER=0
-CUDA_VISIBLE_DEVICES=3 vllm serve \
+CUDA_VISIBLE_DEVICES=2 vllm serve \
     /home/fankeqing/models/Qwen3-VL-8B-Instruct \
     --served-model-name qwen3-vl-8b-local \
     --host 127.0.0.1 --port 8000 \
@@ -39,7 +52,7 @@ CUDA_VISIBLE_DEVICES=3 vllm serve \
     --max-num-seqs 1 \
     --limit-mm-per-prompt '{"image": 4}'
 
-# 1.3 本地 Qwen3-VL-4B：（端口 8001）
+# 1.4 本地 Qwen3-VL-4B：（端口 8001）
 cd /home/fankeqing/projects/cap-x
 source .venv-qwen3vl/bin/activate
 export NO_PROXY="127.0.0.1,localhost"
@@ -55,7 +68,7 @@ CUDA_VISIBLE_DEVICES=0 vllm serve \
     --max-num-seqs 1 \
     --limit-mm-per-prompt '{"image": 4}'
 
-# 1.4 可选：单独启动 SAM3 服务（端口 8114）
+# 1.5 可选：单独启动 SAM3 服务（端口 8114）
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/serving/launch_sam3_server.py \
@@ -95,9 +108,23 @@ do
         --debug True
 done
 
+# ----------------------------------------------------------------------------
+# 2.2 GPT-6.1 Sol 规划 + 本地 Qwen3-VL-8B visual 感知
+# 前提：1.2 的 ChatAnywhere 代理（8111）与 1.3 的本地 Qwen3-VL（8000）均在运行。
+# GPT-6.1 Sol 会接收 agentview/wrist 图与完整多轮反馈。
+# ----------------------------------------------------------------------------
+CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
+    --config-path env_configs/libero/pilot_qwen/spatial_0.yaml \
+    --model gpt-6.1-sol \
+    --server-url http://127.0.0.1:8111/chat/completions \
+    --reasoning-effort medium \
+    --max-tokens 8192 \
+    --total-trials 1 --seed 0 --max-model-generations 2 \
+    --output-dir ./outputs/smoke_spatial --debug True
+
 
 # ----------------------------------------------------------------------------
-# 2.2 单任务冒烟测试：确认语义感知接口与端到端流程可运行
+# 2.3 单任务冒烟测试：确认语义感知接口与端到端流程可运行
 # 前提同 2.1。max-model-generations=1，不会进入反馈修改轮。
 # 将 config 替换为 drawer_goal_0.yaml / stove_goal_7.yaml 可测其他任务。
 # ----------------------------------------------------------------------------
@@ -111,8 +138,8 @@ CUDA_VISIBLE_DEVICES=2 uv run --no-sync --active capx/envs/launch.py \
     --output-dir ./outputs/semantic_smoke_drawer  --debug True
 
 # ----------------------------------------------------------------------------
-# 2.3 本地 Qwen3-VL-8B 作为 CaP 规划模型
-# 前提：仅需 1.2 的 8000 服务；它同时承担 visual 感知与代码规划请求。
+# 2.4 本地 Qwen3-VL-8B 作为 CaP 规划模型
+# 前提：仅需 1.3 的 8000 服务；它同时承担 visual 感知与代码规划请求。
 # ----------------------------------------------------------------------------
 for config in \
     env_configs/libero/pilot_qwen/spatial_0.yaml \
@@ -129,6 +156,34 @@ do
         --debug True
 done
 
+# ----------------------------------------------------------------------------
+# 2.5 批量采集 LIBERO SFT 数据：GPT-6.1 Sol 作为教师模型
+# 前提：1.2 的 ChatAnywhere 代理（8111）与 1.3 的本地 Qwen3-VL（8000）均在运行。
+# 默认遍历 sft_v0 的全部 10 个任务；每任务从 seed 0 开始采集 2 条独立轨迹。
+# 每条轨迹最多生成 5 次代码（首轮加最多四次 REGENERATE）。
+# 每次重跑自动追加新的 run，不会覆盖；输出为
+# outputs/sft_collections/libero_v0/<suite>/task_<id>/seed_<seed>/run_<id>/。
+# ----------------------------------------------------------------------------
+bash scripts/collect_libero_sft.sh \
+    --model gpt-6.1-sol \
+    --server-url http://127.0.0.1:8111/chat/completions \
+    --seed 0 \
+    --seeds-per-task 2 \
+    --max-model-generations 5 \
+    --cuda-visible-devices 3 \
+    --run-label gpt61_sft_v0 \
+    --max-tokens 8192 \
+    --reasoning-effort medium
+
+# 只采集部分简单任务的试运行示例：
+# bash scripts/collect_libero_sft.sh \
+#     --model gpt-6.1-sol \
+#     --server-url http://127.0.0.1:8111/chat/completions \
+#     --tasks spatial_0,object_0,goal_1 \
+#     --seed 0 --seeds-per-task 2 \
+#     --cuda-visible-devices 3 \
+#     --run-label gpt61_sft_smoke
+
 # ============================================================================
 # 4. 快速检查输出
 # 查看某轮代码、结构化 Trace、视频与感知调试图：
@@ -139,3 +194,7 @@ done
 #   video_execution.mp4             agentview 执行视频
 #   video_execution_wrist.mp4       wrist 执行视频
 #   sam3_segments/*_candidate_*.png SAM3 每个候选的本地诊断图
+# SFT 批量采集目录：
+#   outputs/sft_collections/libero_v0/<suite>/task_<id>/seed_<seed>/run_<id>/
+#   metadata.json                   本次任务、seed、教师模型与运行配置
+#   turn_XX/sft_record.json         单轮 SFT 标签与输入/输出产物索引

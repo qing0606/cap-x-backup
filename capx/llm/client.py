@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 GPT_MODELS = [
     "openai/gpt-5.4",
     "openai/o4-mini",
+    "gpt-6.1-sol",
 ]
 VLM_MODELS = [
     "google/gemini-3.1-pro-preview",
@@ -37,6 +38,8 @@ VLM_MODELS = [
     "openai/gpt-5.4",
     "openai/o1",
     "openai/o4-mini",
+    # Served through the local ChatAnywhere OpenAI-compatible proxy.
+    "gpt-6.1-sol",
     "deepseek/deepseek-v3.2",
     "deepseek/deepseek-r1-0528",
     "deepseek/deepseek-r1",

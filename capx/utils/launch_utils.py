@@ -66,6 +66,14 @@ class TrialSummary:
     num_code_blocks: int = 0
 
 
+def _trial_artifact_dir(config: dict[str, Any], trial: int) -> Path:
+    """Return the artifact directory for one trial (or one SFT seed)."""
+    output_dir = Path(config["output_dir"])
+    if config.get("sft_collection", False):
+        return output_dir / f"seed_{trial:04d}" / config["sft_run_dir_name"]
+    return output_dir / f"trial_{trial:02d}"
+
+
 def run_server_proc(api_cfg) -> multiprocessing.Process:
     # Make sure we use spawn for CUDA
     ctx = multiprocessing.get_context("spawn")
@@ -171,6 +179,7 @@ def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
         "save_aggregate_code_and_video": configs_dict.get(
             "save_aggregate_code_and_video", True
         ),
+        "sft_collection": configs_dict.get("sft_collection", None),
     }
 
     return env_factory, merged_config, api_servers
@@ -434,7 +443,7 @@ def _save_trial_artifacts(
     """
     if not config["output_dir"]:
         return None
-    trial_dir = Path(config["output_dir"]) / f"trial_{trial:02d}"
+    trial_dir = _trial_artifact_dir(config, trial)
     trial_dir.mkdir(parents=True, exist_ok=True)
 
     is_final = artifact_label == "final"
@@ -567,7 +576,9 @@ def _print_and_save_summary(
 
     # Write summaries to a txt file
     if config["output_dir"]:
-        with open(Path(config["output_dir"]) / "summaries.txt", "w") as f:
+        summary_dir = Path(config.get("sft_summary_dir") or config["output_dir"])
+        summary_dir.mkdir(parents=True, exist_ok=True)
+        with open(summary_dir / "summaries.txt", "w") as f:
             f.write(f"Model: {args.model}\n")
             f.write(f"Visual Differencing Model: {args.visual_differencing_model}\n") if config[
                 "use_img_differencing"

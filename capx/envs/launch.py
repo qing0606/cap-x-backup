@@ -112,6 +112,9 @@ class LaunchArgs:
     output_tag: str | None = None
     """Short model label appended to output_dir instead of embedding the full model path."""
 
+    sft_run_label: str | None = None
+    """Optional human-readable prefix for an automatically unique SFT collection run."""
+
     debug: bool | None = False
     """Enable debug logging (prints full model responses)."""
 

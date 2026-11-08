@@ -18,6 +18,7 @@ import gc
 import io
 import json
 import os
+import subprocess
 import time
 from typing import Any
 
@@ -42,6 +43,7 @@ from capx.utils.launch_utils import (
     _get_visual_feedback,
     _parse_multi_turn_decision,
     _save_trial_artifacts,
+    _trial_artifact_dir,
 )
 from capx.utils.video_utils import _encode_video_base64, _write_video
 
@@ -151,12 +153,176 @@ def _trial_video_dir(
     reward: float,
 ) -> str:
     """Return the stable output directory path used by one trial's artifacts."""
-    return os.path.join(config["output_dir"], f"trial_{trial:02d}")
+    return str(_trial_artifact_dir(config, trial))
 
 
 def _turn_dir(config: dict[str, Any], trial: int, turn_index: int) -> str:
     """Return the stable directory that contains one executed code turn."""
     return os.path.join(_trial_video_dir(config, trial, {}, 0.0), f"turn_{turn_index:02d}")
+
+
+def _relative_to_trial(path: str, trial_dir: str) -> str:
+    """Return a portable artifact path relative to one trial directory."""
+    return os.path.relpath(path, trial_dir)
+
+
+def _git_revision() -> str | None:
+    """Return the current source revision when the checkout is available."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() or None
+
+
+def _task_metadata(env: CodeExecutionEnvBase) -> dict[str, Any]:
+    """Extract stable task identity without relying on an output-directory name."""
+    handle = getattr(getattr(env, "low_level_env", None), "handle", None)
+    return {
+        "suite": getattr(handle, "suite_name", None),
+        "task_id": getattr(handle, "task_id", None),
+        "official_task_language": getattr(handle, "task_language", None),
+    }
+
+
+def _teacher_metadata(args: LaunchArgs) -> dict[str, Any]:
+    """Record generation settings, deliberately excluding any API secret."""
+    return {
+        "model": args.model,
+        "server_url": args.server_url,
+        "temperature": args.temperature,
+        "max_tokens": args.max_tokens,
+        "reasoning_effort": args.reasoning_effort,
+    }
+
+
+def _write_trial_metadata(
+    env: CodeExecutionEnvBase,
+    args: LaunchArgs,
+    config: dict[str, Any],
+    trial: int,
+) -> dict[str, Any] | None:
+    """Write metadata shared by all turns of a trial for SFT provenance."""
+    if not config.get("output_dir"):
+        return None
+
+    trial_dir = _trial_video_dir(config, trial, {}, 0.0)
+    os.makedirs(trial_dir, exist_ok=True)
+    metadata = {
+        "schema_version": "capx_sft_trial_v1",
+        "trial_index": trial,
+        "seed": trial,
+        "task": _task_metadata(env),
+        "teacher": _teacher_metadata(args),
+        "config_path": args.config_path,
+        "resolved_execution_config": config,
+        "git_revision": _git_revision(),
+    }
+    metadata_name = "metadata.json" if config.get("sft_collection", False) else "trial_metadata.json"
+    with open(os.path.join(trial_dir, metadata_name), "w") as f:
+        json.dump(metadata, f, indent=2, default=str)
+    return metadata
+
+
+def _write_sft_turn_record(
+    config: dict[str, Any],
+    trial: int,
+    turn_index: int,
+    execution_record: dict[str, Any],
+    sft_context: dict[str, Any],
+) -> None:
+    """Write a compact index for one training sample, without duplicating artifacts."""
+    trial_dir = _trial_video_dir(config, trial, {}, 0.0)
+    turn_dir = _turn_dir(config, trial, turn_index)
+    sample_type = (
+        "initial_generation"
+        if sft_context["input_kind"] == "initial"
+        else "feedback_regeneration"
+    )
+    execution_success = execution_record["sandbox_rc"] == 0
+    task_success = bool(execution_record["task_completed"])
+    record = {
+        "schema_version": "capx_sft_turn_v1",
+        "sample_id": f"{sft_context['task'].get('suite', 'unknown')}/"
+        f"{sft_context['task'].get('task_id', 'unknown')}/"
+        f"seed_{trial:04d}/turn_{turn_index:02d}",
+        # Flat identifiers make JSONL conversion and dataset filtering simple.
+        "suite": sft_context["task"].get("suite"),
+        "task_id": sft_context["task"].get("task_id"),
+        "trial_index": trial,
+        "seed": trial,
+        "teacher_model": sft_context["teacher"].get("model"),
+        "turn_index": turn_index,
+        "sample_type": sample_type,
+        # These labels apply to this program execution only, not the eventual
+        # result of a later regenerated program in the same trajectory.
+        "execution_success": execution_success,
+        "task_success": task_success,
+        "accepted_for_sft": task_success,
+        "task": sft_context["task"],
+        "teacher": sft_context["teacher"],
+        "turn": {
+            "index": turn_index,
+            "generation": sft_context["generation"],
+            "regenerated": sft_context["regenerated"],
+            "input_kind": sft_context["input_kind"],
+            "prompt_path": sft_context["prompt_path"],
+            "image_paths": sft_context["image_paths"],
+        },
+        "target": {
+            "code_path": _relative_to_trial(
+                os.path.join(turn_dir, "executed_code.py"), trial_dir
+            ),
+            "raw_response_path": sft_context["raw_response_path"],
+        },
+        "execution": {
+            "record_path": _relative_to_trial(
+                os.path.join(turn_dir, "execution.json"), trial_dir
+            ),
+            "sandbox_rc": execution_record["sandbox_rc"],
+            "reward": execution_record["reward"],
+            "task_completed_after_turn": execution_record["task_completed"],
+            "terminated": execution_record["terminated"],
+            "truncated": execution_record["truncated"],
+        },
+        "trial_result": None,
+    }
+    with open(os.path.join(turn_dir, "sft_record.json"), "w") as f:
+        json.dump(record, f, indent=2, default=str)
+
+
+def _finalize_sft_turn_records(
+    config: dict[str, Any],
+    trial: int,
+    *,
+    trajectory_final_success: bool,
+    reward: float,
+    sandbox_rc: int,
+    num_model_generations: int,
+) -> None:
+    """Attach final trial-level labels to every already-written SFT record."""
+    if not config.get("output_dir"):
+        return
+    trial_dir = _trial_video_dir(config, trial, {}, 0.0)
+    for turn_dir_name in os.listdir(trial_dir) if os.path.isdir(trial_dir) else []:
+        record_path = os.path.join(trial_dir, turn_dir_name, "sft_record.json")
+        if not os.path.isfile(record_path):
+            continue
+        with open(record_path) as f:
+            record = json.load(f)
+        record["trial_result"] = {
+            "trajectory_final_success": bool(trajectory_final_success),
+            "final_reward": reward,
+            "final_sandbox_rc": sandbox_rc,
+            "num_model_generations": num_model_generations,
+        }
+        with open(record_path, "w") as f:
+            json.dump(record, f, indent=2, default=str)
 
 
 def _set_api_debug_output_dir(env: CodeExecutionEnvBase, output_dir: str | None) -> None:
@@ -590,6 +756,9 @@ def _save_turn_execution_record(
         json.dump(record, f, indent=2, default=str)
     with open(os.path.join(turn_dir, "executed_code.py"), "w") as f:
         f.write(code)
+    sft_context = (metadata or {}).get("sft_context")
+    if sft_context is not None:
+        _write_sft_turn_record(config, trial, turn_index, record, sft_context)
 
 
 def _save_turn_and_combined_videos(
@@ -1120,6 +1289,11 @@ def _run_single_trial(
         signal.alarm(1000)  # restart fresh 1000s from now
     obs["full_prompt"] = copy.deepcopy(obs["full_prompt"])
     _patch_libero_goal(env, obs)
+    trial_sft_metadata = _write_trial_metadata(env, args, config, trial)
+    sft_shared = {
+        "task": (trial_sft_metadata or {"task": _task_metadata(env)})["task"],
+        "teacher": (trial_sft_metadata or {"teacher": _teacher_metadata(args)})["teacher"],
+    }
 
     if config["record_video"] and hasattr(env, "enable_video_capture"):
         env.enable_video_capture(True, clear=True, wrist_camera=use_wrist)
@@ -1234,7 +1408,37 @@ def _run_single_trial(
     # Parse initial code into blocks
     initial_blocks = _extract_code(raw_code)
     code_blocks.extend(initial_blocks)
-    code_block_metadata.extend([{"generation": 0, "regenerated": False}] * len(initial_blocks))
+    initial_image_paths = [
+        path
+        for path in (
+            "turn_00/input_initial_agentview.png",
+            "turn_00/input_initial_wrist.png",
+        )
+        if os.path.isfile(os.path.join(trial_dir, path))
+    ]
+    initial_sft_context = {
+        **sft_shared,
+        "generation": 0,
+        "regenerated": False,
+        "input_kind": "initial",
+        "prompt_path": "turn_00/model_prompt_initial.txt",
+        "image_paths": initial_image_paths,
+        "raw_response_path": (
+            "turn_00/oracle_code.py"
+            if config["use_oracle_code"]
+            else "turn_00/model_response_round_00_initial.txt"
+        ),
+    }
+    code_block_metadata.extend(
+        [
+            {
+                "generation": 0,
+                "regenerated": False,
+                "sft_context": initial_sft_context,
+            }
+        ]
+        * len(initial_blocks)
+    )
     all_responses.append({
         "block_idx": [0],
         "code_blocks": initial_blocks,
@@ -1391,9 +1595,35 @@ def _run_single_trial(
                 del code_blocks[code_block_idx:]
                 del code_block_metadata[code_block_idx:]
                 code_blocks.extend(new_blocks)
+                feedback_image_paths = [
+                    path
+                    for path in (
+                        f"turn_{turn_index:02d}/feedback_current_agentview.png",
+                        f"turn_{turn_index:02d}/feedback_current_wrist.png",
+                    )
+                    if os.path.isfile(os.path.join(trial_dir, path))
+                ]
+                regenerated_sft_context = {
+                    **sft_shared,
+                    "generation": num_regenerations + 1,
+                    "regenerated": True,
+                    "input_kind": "feedback",
+                    "prompt_path": f"turn_{turn_index:02d}/feedback_prompt.txt",
+                    "image_paths": feedback_image_paths,
+                    "raw_response_path": (
+                        f"turn_{code_block_idx:02d}/model_response_round_"
+                        f"{num_regenerations + 1:02d}_regenerate.txt"
+                    ),
+                }
                 code_block_metadata.extend(
-                    [{"generation": num_regenerations + 1, "regenerated": True,
-                      "regenerated_at_idx": code_block_idx}]
+                    [
+                        {
+                            "generation": num_regenerations + 1,
+                            "regenerated": True,
+                            "regenerated_at_idx": code_block_idx,
+                            "sft_context": regenerated_sft_context,
+                        }
+                    ]
                     * len(new_blocks)
                 )
                 num_regenerations += 1
@@ -1483,6 +1713,14 @@ def _run_single_trial(
         _save_trial_video(env, config, trial, info_step, reward, num_code_blocks)
 
     success = info_step["sandbox_rc"] == 0
+    _finalize_sft_turn_records(
+        config,
+        trial,
+        trajectory_final_success=bool(info_step.get("task_completed", False)),
+        reward=reward,
+        sandbox_rc=info_step["sandbox_rc"],
+        num_model_generations=num_model_generations,
+    )
 
     # --- Evolving skill library integration (opt-in) ---
     if config.get("evolve_skill_library", False) and info_step.get("task_completed", False):
