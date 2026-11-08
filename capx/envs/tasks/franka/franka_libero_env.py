@@ -1,4 +1,5 @@
 from capx.envs.tasks.base import CodeExecutionEnvBase
+from capx.envs.prompts import LIBERO_INITIAL_PROMPT
 EMPTY_CODE = ""
 
 DEBUG_CODE = """
@@ -455,13 +456,14 @@ else:
 class FrankaLiberoCodeEnv(CodeExecutionEnvBase):
     """Generic high-level code environment for any LIBERO task.
 
-    Unlike the task-specific subclasses (e.g. FrankaLiberoPickAlphabetSoupCodeEnv),
-    this class does not hardcode a prompt or oracle code.  Both are expected to
-    come from the YAML config via ``CodeExecEnvConfig.prompt``.
+    The shared LIBERO initial prompt is the default. Task YAML may override it
+    through ``CodeExecEnvConfig.prompt`` when task-specific guidance is needed.
 
     The LIBERO suite_name and task_id are specified on the low-level env
     (``FrankaLiberoEnv``) in the YAML config, so no per-task Python file is needed.
     """
+
+    prompt = LIBERO_INITIAL_PROMPT
 
     # oracle_code = PICK_X_PLACE_IN_BASKET_CODE
     # oracle_code = PICK_MILK_PLACE_IN_BASKET_CODE

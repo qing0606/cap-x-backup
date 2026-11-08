@@ -14,27 +14,6 @@ from capx.envs.configs.instantiate import instantiate as cfg_instantiate
 from capx.envs.configs.loader import DictLoader
 from capx.integrations.base_api import ApiBase, get_api
 
-
-VISUAL_POINT_GROUNDING_PROMPT = """Point-prompt grounding:
-For each `segment_sam3_point_prompt` call, select the object or interactive
-component needed for the CURRENT program step, not necessarily the first
-object of the entire task. Use a clearly interior visible point on that target;
-avoid the table, background, neighbouring objects, boundaries, highlights, and
-occluded regions. For articulated tasks, point at the relevant handle or knob,
-not the whole cabinet or appliance. Use the coordinate convention documented
-by this API without additional conversions."""
-
-SAM3_POINT_COORDINATE_PROMPTS = {
-    "native": """The `segment_sam3_point_prompt` API expects native `(x, y)` image
-pixel coordinates. Use this API coordinate convention directly; do not introduce
-an alternative coordinate system or extra conversions.""",
-    "0to1000": """The `segment_sam3_point_prompt` API expects `(x, y)` coordinates on a
-0--1000 image grid: `(0, 0)` is the top-left corner and `(1000, 1000)` is the
-bottom-right corner. Pass this 0--1000 point directly to the API; it maps the
-point to the current image resolution internally. Do not do your own conversion.""",
-}
-
-
 class Tee(io.TextIOBase):
     """This allows streaming stdout and stderr to both the console and a buffer
     (enables breakpointing for debugging!)
@@ -62,10 +41,8 @@ class CodeExecEnvConfig:
         apis: List of API names to expose to user code (e.g., "graspnet-real").
         prompt: Task instruction for the agent.
         multi_turn_prompt: Instruction for the agent to regenerate the code for multi-turn.
-        visual_point_grounding_prompt: Append point-prompt grounding guidance to
-            this experiment's model prompt.
-        sam3_point_coordinate_mode: Point-coordinate protocol exposed to the
-            coding agent: ``native`` or ``0to1000``.
+        sam3_point_coordinate_mode: Runtime protocol for raw SAM3 point prompts:
+            ``native`` or ``0to1000``. The public API docstring describes both.
     """
 
     low_level: Env | str
@@ -77,8 +54,9 @@ class CodeExecEnvConfig:
     privileged: bool = False
     enable_render: bool = True
     viser_debug: bool = False
-    visual_point_grounding_prompt: bool = False
     sam3_point_coordinate_mode: str = "native"
+    perception: dict[str, Any] | None = None
+    """Internal perception-provider configuration; never shown as a policy API."""
 
 
 class SimpleExecutor:
@@ -122,16 +100,19 @@ class CodeExecutionEnvBase(Env):
         )  # type: ignore[assignment]
         # Create APIs once; maximize sharing inside a worker via lru_cache in get_api
         self._apis: dict[str, ApiBase] = {n: get_api(n)(self.low_level_env) for n in cfg.apis}
-        if cfg.sam3_point_coordinate_mode not in SAM3_POINT_COORDINATE_PROMPTS:
+        if cfg.sam3_point_coordinate_mode not in {"native", "0to1000"}:
             raise ValueError(
                 "sam3_point_coordinate_mode must be one of "
-                f"{sorted(SAM3_POINT_COORDINATE_PROMPTS)}, got "
+                "['native', '0to1000'], got "
                 f"{cfg.sam3_point_coordinate_mode!r}"
             )
         for api in self._apis.values():
             set_point_coordinate_mode = getattr(api, "set_point_coordinate_mode", None)
             if callable(set_point_coordinate_mode):
                 set_point_coordinate_mode(cfg.sam3_point_coordinate_mode)
+            configure_perception = getattr(api, "configure_perception", None)
+            if callable(configure_perception):
+                configure_perception(cfg.perception)
         # for api in self._apis.values():
         #     api.set_env(self.low_level_env)
         self._executor = SimpleExecutor(self.low_level_env, self._apis)
@@ -144,15 +125,6 @@ class CodeExecutionEnvBase(Env):
         # YAML configs should only set prompt when they need to override the class default
         # (e.g., multi-turn variants that add extra instructions).
         self._task_prompt = cfg.prompt if cfg.prompt is not None else self.prompt
-        if cfg.visual_point_grounding_prompt:
-            self._task_prompt = (
-                f"{self._task_prompt.rstrip()}\n\n{VISUAL_POINT_GROUNDING_PROMPT}"
-            )
-        self._task_prompt = (
-            f"{self._task_prompt.rstrip()}\n\n"
-            f"{SAM3_POINT_COORDINATE_PROMPTS[cfg.sam3_point_coordinate_mode]}"
-        )
-
         # Oracle code: YAML config overrides class attribute
         if cfg.oracle_code is not None:
             self.oracle_code = cfg.oracle_code

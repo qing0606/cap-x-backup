@@ -90,6 +90,11 @@ class PointPromptRequest(BaseModel):
     point_coords: list[float]  # [x, y] — JSON arrays, not tuples
 
 
+class BoxPromptRequest(BaseModel):
+    image_base64: str
+    box_xyxy: list[float]  # [x1, y1, x2, y2] in native image pixels
+
+
 class PointPromptResponse(BaseModel):
     scores: list[float]
     masks_base64: str
@@ -214,6 +219,72 @@ def _do_segment_point(pil_image: Image.Image, point_coords_tuple: tuple[float, f
     )
 
 
+_MAX_BOX_PROMPT_CANDIDATES = 3
+
+
+def _do_segment_box(pil_image: Image.Image, box_xyxy: tuple[float, float, float, float]):
+    """Blocking SAM3 box-prompt segmentation (runs on the GPU thread).
+
+    The public request uses native pixel coordinates, whereas SAM3's image
+    processor expects a normalized [center_x, center_y, width, height] box.
+    """
+    x1, y1, x2, y2 = box_xyxy
+    width, height = pil_image.size
+    if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
+        raise ValueError(
+            f"box_xyxy must lie inside a {width}x{height} image with x1<x2 and y1<y2; "
+            f"got {box_xyxy}"
+        )
+
+    normalized_box = [
+        ((x1 + x2) * 0.5) / width,
+        ((y1 + y2) * 0.5) / height,
+        (x2 - x1) / width,
+        (y2 - y1) / height,
+    ]
+    _device_type = "cuda" if "cuda" in _DEVICE else "cpu"
+    dtype_context = torch.autocast(_device_type, dtype=torch.bfloat16)
+
+    with dtype_context:
+        inference_state = _PROCESSOR.set_image(pil_image)
+        output = _PROCESSOR.add_geometric_prompt(
+            box=normalized_box,
+            label=True,
+            state=inference_state,
+        )
+
+    masks_tensor = output.get("masks")
+    boxes_tensor = output.get("boxes")
+    scores_tensor = output.get("scores")
+    if masks_tensor is None or boxes_tensor is None or scores_tensor is None:
+        return SegmentResponse(results=[])
+
+    masks_np = _to_numpy(masks_tensor)
+    boxes_np = _to_numpy(boxes_tensor)
+    scores_np = _to_numpy(scores_tensor)
+    if masks_np.ndim == 4 and masks_np.shape[1] == 1:
+        masks_np = masks_np.squeeze(1)
+
+    # Geometric prompts can produce hundreds of region proposals.  The point
+    # prompt API already exposes the three highest-scoring alternatives, so do
+    # the same here: it keeps the external API compact and makes the box/point
+    # probe directly comparable.
+    scores_flat = scores_np.reshape(-1)
+    top_indices = np.argsort(-scores_flat)[:_MAX_BOX_PROMPT_CANDIDATES]
+    results_data = []
+    for index in top_indices:
+        results_data.append(
+            MaskData(
+                mask_base64=encode_mask(masks_np[index] > 0),
+                shape=masks_np[index].shape,
+                box=boxes_np[index].tolist(),
+                score=float(scores_flat[index]),
+                label="box_prompt",
+            )
+        )
+    return SegmentResponse(results=results_data)
+
+
 @app.post("/segment_point", response_model=PointPromptResponse)
 async def segment_point(req: PointPromptRequest):
     if _PROCESSOR is None or _MODEL is None:
@@ -231,6 +302,24 @@ async def segment_point(req: PointPromptRequest):
     except Exception as e:
         logger.error(f"Point prompt inference failed: {e}")
         raise HTTPException(status_code=500, detail=f"Point prompt inference failed: {e}")
+
+
+@app.post("/segment_box", response_model=SegmentResponse)
+async def segment_box(req: BoxPromptRequest):
+    """Segment an instance using a native-pixel [x1, y1, x2, y2] box prompt."""
+    if _PROCESSOR is None or _MODEL is None:
+        raise HTTPException(status_code=503, detail="Model not initialized")
+    if len(req.box_xyxy) != 4:
+        raise HTTPException(status_code=400, detail="box_xyxy must contain four values")
+
+    pil_image = decode_image(req.image_base64)
+    try:
+        return await _run_on_gpu(_do_segment_box, pil_image, tuple(req.box_xyxy))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        logger.error(f"Box prompt inference failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Box prompt inference failed: {e}")
 
 
 def main(

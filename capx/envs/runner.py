@@ -18,6 +18,7 @@ from typing import Any
 from tqdm import tqdm
 
 from capx.envs.configs.instantiate import instantiate
+from capx.envs.prompts import resolve_multi_turn_prompt
 from capx.envs.tasks.base import CodeExecutionEnvBase
 from capx.envs.trial import (
     _annotate_code_blocks,
@@ -156,7 +157,9 @@ def _run_headless_trials(
 
     # Execute trials
     if config["num_workers"] > 1:
-        setup_fn = functools.partial(_worker_setup, env_factory=env_factory)
+        setup_fn = functools.partial(
+            _worker_setup, env_factory=env_factory, config=config
+        )
         trial_fn = functools.partial(_run_single_trial_worker, args=args, config=config)
         summaries = run_parallel_with_setup(
             trial_ids,
@@ -180,14 +183,16 @@ def _run_headless_trials(
 # Worker setup and trial dispatch
 # ---------------------------------------------------------------------------
 
-def _worker_setup(*, env_factory: dict[str, Any]) -> tuple[Any, str | None]:
+def _worker_setup(
+    *, env_factory: dict[str, Any], config: dict[str, Any]
+) -> tuple[Any, str | None]:
     """Create the environment once per parallel worker.
 
     Returns:
         Tuple of (environment, multi_turn_prompt).
     """
     env = instantiate(env_factory)
-    multi_turn_prompt = env_factory["cfg"].get("multi_turn_prompt", None)
+    multi_turn_prompt = resolve_multi_turn_prompt(env_factory, config)
     return (env, multi_turn_prompt)
 
 
@@ -267,7 +272,7 @@ def _run_trial_batch(
     finally:
         sys.argv = original_sys_argv
 
-    multi_turn_prompt = env_factory["cfg"].get("multi_turn_prompt", None)
+    multi_turn_prompt = resolve_multi_turn_prompt(env_factory, config)
 
     summaries: list[TrialSummary] = []
     for trial in tqdm(trial_indices, desc="Running Trials"):

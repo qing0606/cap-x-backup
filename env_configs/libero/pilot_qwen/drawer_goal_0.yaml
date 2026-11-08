@@ -1,80 +1,10 @@
 # Qwen 3.8 Max Pilot: articulated-object task.
 # LIBERO Goal task 0: open the middle drawer of the cabinet.
+_base_: base.yaml
+
 env:
-  _target_: capx.envs.tasks.franka.franka_libero_env.FrankaLiberoCodeEnv
   cfg:
-    _target_: capx.envs.tasks.base.CodeExecEnvConfig
     low_level:
-      _target_: capx.envs.simulators.libero.FrankaLiberoEnv
       suite_name: libero_goal
       task_id: 0
-    privileged: false
-    # Experimental visual grounding with a model-facing 0--1000 SAM3 point grid.
-    visual_point_grounding_prompt: true
-    sam3_point_coordinate_mode: 0to1000
-    apis: [FrankaLiberoApiReduced]
-    prompt: |
-      You are controlling a Franka Emika robot with API described below.
-      Goal: {libero_environment_goal}
-      You receive an image of the initial scene. You may write Python comments
-      for reasoning but ONLY write executable Python code, without code fences.
-      Use the available APIs to observe, reason, and act.
-    multi_turn_prompt: |
-      The following complete program was just executed from the initial state:
-      ```python
-      {executed_code}
-      ```
-      The current console stdout is:
-      ```
-      {console_stdout}
-      ```
-      The current console stderr is:
-      ```
-      {console_stderr}
-      ```
-      Structured non-privileged environment feedback from this execution:
-      ```json
-      {environment_feedback}
-      ```
-      Earlier attempt history (the complete previous attempt is already shown above):
-      ```json
-      {attempt_history}
-      ```
-      The reported failure stage indicates where execution failed, not necessarily
-      the root cause. When revising the program, consider whether earlier target
-      selection, segmentation, geometric reasoning, or planning decisions
-      contributed to the failure.
-      If you choose `REGENERATE`, the simulator will reset to the exact same
-      initial state (same trial seed) before your program runs. Return one
-      complete standalone replacement program: include every observation,
-      perception, motion, and gripper action required for the goal. Do not
-      return a patch, continuation, or only the missing tail of the program.
-      Respond with exactly one of:
-      - `REGENERATE` followed immediately by new Python code in a fenced code block.
-      - `FINISH` if the task appears complete.
-api_servers:
-  - _target_: capx.serving.launch_pyroki_server.main
-    port: 8116
-    host: 127.0.0.1
-    robot: panda_description
-    target_link: panda_hand
-  - _target_: capx.serving.launch_contact_graspnet_server.main
-    port: 8115
-    host: 127.0.0.1
-  - _target_: capx.serving.launch_sam3_server.main
-    device: cuda
-    port: 8114
-    host: 127.0.0.1
-    checkpoint_path: /home/fankeqing/models/sam3/sam3.pt
-record_video: true
 output_dir: ./outputs/drawer_goal_0
-use_visual_feedback: true
-use_wrist_camera: true
-save_multiturn_prompts: true
-max_model_generations: 3
-reset_before_regeneration: true
-structured_environment_feedback: true
-save_aggregate_code_and_video: false
-trials: 1
-seed: 0
-num_workers: 1

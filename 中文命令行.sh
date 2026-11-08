@@ -1,109 +1,35 @@
-# robosuite运行环境
-nvidia-smi
-cd /home/fankeqing/projects/cap-x
-source /home/fankeqing/projects/cap-x/.venv/bin/activate
+# CaP-X 常用命令
+# 任务启动器会按 YAML 自动启动 SAM3 (:8114)、Contact-GraspNet (:8115) 与 PyRoki (:8116)。
 
-# ==================== Qwen 3.8 Max + LIBERO ====================
-#  主进程会按配置自动启动 SAM3 (:8114)、Contact-GraspNet (:8115)、PyRoki (:8116)。
-# ---- 终端 1：启动本地 OpenAI 兼容代理（保持该终端运行）----
+# ============================================================================
+# 0. 基础检查
+cd /home/fankeqing/projects/cap-x
+nvidia-smi
+tmux new -s visual
+tmux attach -t visual
+tmux attach -t qwen3-8
+
+# ============================================================================
+# 1. 模型服务端
+# 1.1 Qwen 3.8 Max：代码规划代理（端口 8110）
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 source /home/fankeqing/.config/cap-x/secrets.env
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="$NO_PROXY"
 uv run --no-sync --active capx/serving/openrouter_server.py \
     --api-key "$QWEN_API_KEY" \
     --base-url "https://dashscope.aliyuncs.com/compatible-mode/v1" \
     --host 127.0.0.1 --port 8110
 
-# ---- 终端 2：运行 3 类交互 Qwen Pilot----
-cd /home/fankeqing/projects/cap-x
-source .venv-libero/bin/activate
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
-export no_proxy="$NO_PROXY"
-export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
-for config in \
-    env_configs/libero/pilot_qwen/spatial_0.yaml \
-    env_configs/libero/pilot_qwen/drawer_goal_0.yaml \
-    env_configs/libero/pilot_qwen/stove_goal_7.yaml
-do
-    uv run --no-sync --active capx/envs/launch.py \
-        --config-path "$config" \
-        --model qwen3.8-max \
-        --server-url http://127.0.0.1:8110/chat/completions \
-        --temperature 0.2 \
-        --max-tokens 8192 \
-        --total-trials 2 --seed 0 --max-model-generations 5 \
-        --debug True
-done
-
-#  测试选点
-.venv-libero/bin/python scripts/probe_qwen_point_prompt_variants.py \
-    --image outputs/qwen3.8-max/spatial_0/trial_00/turn_00/input_initial_agentview.png \
-    --task "Place the black bowl that is between the plate and the ramekin on the plate."
-
-.venv-libero/bin/python scripts/probe_qwen_point_prompt_variants.py \
-    --image outputs/qwen3.8-max/drawer_goal_0/trial_00/turn_00/input_initial_agentview.png \
-    --task "Open the middle drawer of the cabinet."
-
-.venv-libero/bin/python scripts/probe_qwen_point_prompt_variants.py \
-    --image outputs/qwen3.8-max/stove_goal_7/trial_00/turn_00/input_initial_agentview.png \
-    --task "Turn on the stove."
-
-# ---- 终端 1：启动本地 Qwen3-VL-4B 服务（保持该终端运行）----
-# 使用物理 GPU 0；模型服务仅监听本机的 8000 端口。
+# 1.2 本地 Qwen3-VL-8B：visual 感知服务或本地 CaP 模型（端口 8000）
+# 推荐：GPU 0 用于该模型，GPU 3 用于 LIBERO / SAM3 / GraspNet。
 cd /home/fankeqing/projects/cap-x
 source .venv-qwen3vl/bin/activate
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="$NO_PROXY"
-# FlashInfer 会即时编译 CUDA kernel；不要使用系统里过旧的 /usr/bin/nvcc (CUDA 10.1)。
-export CUDA_HOME="/home/fankeqing/projects/cap-x/.venv-qwen3vl/lib/python3.12/site-packages/nvidia/cu13"
-export CUDA_PATH="$CUDA_HOME"
-export CUDACXX="$CUDA_HOME/bin/nvcc"
-export PATH="$CUDA_HOME/bin:$PATH"
-export LD_LIBRARY_PATH="$CUDA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# 当前 FlashInfer 的 CUDA 13.4 编译器与 Torch 随包的 CUDA 13.0 头文件不匹配。
-# 对单请求 CaP-X，使用原生 sampler 的性能损失很小，并可避免该 JIT 编译路径。
 export VLLM_USE_FLASHINFER_SAMPLER=0
-CUDA_VISIBLE_DEVICES=0 vllm serve \
-    /home/fankeqing/models/Qwen3-VL-4B-Instruct \
-    --served-model-name qwen3-vl-4b-local \
-    --host 127.0.0.1 --port 8000 \
-    --dtype bfloat16 \
-    --gpu-memory-utilization 0.75 \
-    --max-model-len 32768 \
-    --max-num-seqs 1 \
-    --limit-mm-per-prompt '{"image": 4}'
-
-# ---- 终端 2：运行三个任务（每任务 2 个 seed，最多 5 次生成）----
-cd /home/fankeqing/projects/cap-x
-source .venv-libero/bin/activate
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
-export no_proxy="$NO_PROXY"
-export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
-for config in \
-    env_configs/libero/pilot_qwen/spatial_0.yaml \
-    env_configs/libero/pilot_qwen/drawer_goal_0.yaml \
-    env_configs/libero/pilot_qwen/stove_goal_7.yaml
-do
-    CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
-        --config-path "$config" \
-        --model qwen3-vl-4b-local \
-        --server-url http://127.0.0.1:8000/v1/chat/completions \
-        --temperature 0.2 \
-        --max-tokens 8192 \
-        --total-trials 2 --seed 0 --max-model-generations 5 \
-        --debug True
-done
-
-# ---- 终端 1：启动本地 Qwen3-VL-8B 服务（保持该终端运行）----
-cd /home/fankeqing/projects/cap-x
-source .venv-qwen3vl/bin/activate
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
-export no_proxy="$NO_PROXY"
-# 避开这台机器上 FlashInfer 的 CUDA JIT 兼容问题
-export VLLM_USE_FLASHINFER_SAMPLER=0
-CUDA_VISIBLE_DEVICES=0 vllm serve \
+CUDA_VISIBLE_DEVICES=3 vllm serve \
     /home/fankeqing/models/Qwen3-VL-8B-Instruct \
     --served-model-name qwen3-vl-8b-local \
     --host 127.0.0.1 --port 8000 \
@@ -113,12 +39,81 @@ CUDA_VISIBLE_DEVICES=0 vllm serve \
     --max-num-seqs 1 \
     --limit-mm-per-prompt '{"image": 4}'
 
-# ---- 终端 2：运行三个任务（每任务 2 个 seed，最多 5 次生成）----
+# 1.3 本地 Qwen3-VL-4B：（端口 8001）
+cd /home/fankeqing/projects/cap-x
+source .venv-qwen3vl/bin/activate
+export NO_PROXY="127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+export VLLM_USE_FLASHINFER_SAMPLER=0
+CUDA_VISIBLE_DEVICES=0 vllm serve \
+    /home/fankeqing/models/Qwen3-VL-4B-Instruct \
+    --served-model-name qwen3-vl-4b-local \
+    --host 127.0.0.1 --port 8001 \
+    --dtype bfloat16 \
+    --gpu-memory-utilization 0.75 \
+    --max-model-len 32768 \
+    --max-num-seqs 1 \
+    --limit-mm-per-prompt '{"image": 4}'
+
+# 1.4 可选：单独启动 SAM3 服务（端口 8114）
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
-export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost"
+CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/serving/launch_sam3_server.py \
+    --checkpoint-path /home/fankeqing/models/sam3/sam3.pt \
+    --device cuda \
+    --host 127.0.0.1 --port 8114
+
+# ============================================================================
+# 2. LIBERO 任务运行
+# ============================================================================
+
+# 每个运行任务的终端先执行一次。
+cd /home/fankeqing/projects/cap-x
+source .venv-libero/bin/activate
+export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="$NO_PROXY"
 export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
+
+# ----------------------------------------------------------------------------
+# 2.1 推荐主实验：Qwen 3.8 Max 规划 + 本地 Qwen3-VL-8B visual 感知
+# 前提：1.1 的 8110 与 1.2 的 8000 均在运行。
+# 3 个任务 × 每任务 2 trials × 最多 5 次完整程序生成。
+# 不传 --output-dir 时，输出按模型与任务自动归档到 outputs/ 下。
+# ----------------------------------------------------------------------------
+for config in \
+    env_configs/libero/pilot_qwen/spatial_0.yaml \
+    env_configs/libero/pilot_qwen/drawer_goal_0.yaml \
+    env_configs/libero/pilot_qwen/stove_goal_7.yaml
+do
+    CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
+        --config-path "$config" \
+        --model qwen3.8-max \
+        --server-url http://127.0.0.1:8110/chat/completions \
+        --temperature 0.2 \
+        --max-tokens 8192 \
+        --total-trials 2 --seed 0 --max-model-generations 5 \
+        --debug True
+done
+
+
+# ----------------------------------------------------------------------------
+# 2.2 单任务冒烟测试：确认语义感知接口与端到端流程可运行
+# 前提同 2.1。max-model-generations=1，不会进入反馈修改轮。
+# 将 config 替换为 drawer_goal_0.yaml / stove_goal_7.yaml 可测其他任务。
+# ----------------------------------------------------------------------------
+CUDA_VISIBLE_DEVICES=2 uv run --no-sync --active capx/envs/launch.py \
+    --config-path env_configs/libero/pilot_qwen/drawer_goal_0.yaml \
+    --model qwen3.8-max \
+    --server-url http://127.0.0.1:8110/chat/completions \
+    --temperature 0.2 \
+    --max-tokens 8192 \
+    --total-trials 1 --seed 0 --max-model-generations 2 \
+    --output-dir ./outputs/semantic_smoke_drawer  --debug True
+
+# ----------------------------------------------------------------------------
+# 2.3 本地 Qwen3-VL-8B 作为 CaP 规划模型
+# 前提：仅需 1.2 的 8000 服务；它同时承担 visual 感知与代码规划请求。
+# ----------------------------------------------------------------------------
 for config in \
     env_configs/libero/pilot_qwen/spatial_0.yaml \
     env_configs/libero/pilot_qwen/drawer_goal_0.yaml \
@@ -133,3 +128,14 @@ do
         --total-trials 2 --seed 0 --max-model-generations 5 \
         --debug True
 done
+
+# ============================================================================
+# 4. 快速检查输出
+# 查看某轮代码、结构化 Trace、视频与感知调试图：
+#   outputs/<model>/<task>/trial_XX/turn_YY/
+# 重点文件：
+#   executed_code.py                实际执行的完整程序
+#   execution.json                  reward、任务状态、API Trace、错误信息
+#   video_execution.mp4             agentview 执行视频
+#   video_execution_wrist.mp4       wrist 执行视频
+#   sam3_segments/*_candidate_*.png SAM3 每个候选的本地诊断图

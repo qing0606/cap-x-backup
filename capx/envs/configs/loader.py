@@ -82,6 +82,8 @@ class DictLoader:
             filenames: A single file path or a list of file paths to load.
                        If a list is provided, later files in the list will override
                        the configurations from earlier files.
+                       A YAML file may also declare ``_base_`` as a relative YAML
+                       path or list of paths; its own fields override those bases.
             keys: Keys to load and return. If not given, return all keys
                   (whose values are config objects) in a dict.
 
@@ -115,17 +117,46 @@ class DictLoader:
             assert keys is not None
             return tuple(_cast_to_config(cfg[k]) for k in keys)  # type: ignore
 
-        if isinstance(filenames, str):
-            # Single file load behavior
-            filename = os.path.expanduser(filenames).replace("/./", "/")  # redundant
+        def _load_file(filename: str, include_stack: tuple[str, ...] = ()) -> DictConfig:
+            """Load one YAML file and merge any relative ``_base_`` configs first."""
+            filename = os.path.realpath(os.path.expanduser(filename).replace("/./", "/"))
             if os.path.splitext(filename)[1] not in [".yaml", ".yml"]:
                 raise ValueError(f"Config file {filename} has to be a yaml file.")
+            if filename in include_stack:
+                cycle = " -> ".join((*include_stack, filename))
+                raise ValueError(f"Configuration inheritance cycle detected: {cycle}")
 
             with open(filename) as f:
                 obj = yaml.unsafe_load(f)
-            #  ret = OmegaConf.create(obj, flags={"allow_objects": True})
-            ret = OmegaConf.create(obj)
-            return _handle_keys(ret, keys, has_keys)
+            if obj is None:
+                obj = {}
+            if not isinstance(obj, dict):
+                raise TypeError(f"Config file {filename} must contain a YAML mapping.")
+
+            base_filenames = obj.pop("_base_", None)
+            if base_filenames is None:
+                base_filenames = []
+            elif isinstance(base_filenames, str):
+                base_filenames = [base_filenames]
+            elif not isinstance(base_filenames, list) or not all(
+                isinstance(base_filename, str) for base_filename in base_filenames
+            ):
+                raise TypeError(
+                    f"_base_ in {filename} must be a YAML path or a list of YAML paths."
+                )
+
+            merged_cfg = OmegaConf.create()
+            config_dir = os.path.dirname(filename)
+            for base_filename in base_filenames:
+                if not os.path.isabs(base_filename):
+                    base_filename = os.path.join(config_dir, base_filename)
+                merged_cfg = OmegaConf.merge(
+                    merged_cfg, _load_file(base_filename, (*include_stack, filename))
+                )
+            return OmegaConf.merge(merged_cfg, OmegaConf.create(obj))
+
+        if isinstance(filenames, str):
+            return _handle_keys(_load_file(filenames), keys, has_keys)
 
         elif isinstance(filenames, list):
             # Multiple files load and merge behavior
@@ -136,7 +167,9 @@ class DictLoader:
             merged_cfg = OmegaConf.create()
 
             for filename in filenames:
-                cfg = DictLoader.load(filename)
+                if not isinstance(filename, str):
+                    raise TypeError("filenames must be a string or a list of strings.")
+                cfg = _load_file(filename)
                 merged_cfg = OmegaConf.merge(merged_cfg, cfg)
 
             return _handle_keys(merged_cfg, keys, has_keys)

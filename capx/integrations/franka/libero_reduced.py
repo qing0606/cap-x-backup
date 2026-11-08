@@ -25,6 +25,7 @@ from capx.integrations.franka.common import (
     solve_ik_with_convergence,
 )
 from capx.integrations.vision.graspnet import init_contact_graspnet, init_contact_graspnet_point_clouds
+from capx.integrations.vision.perception import PerceptionProvider, build_perception_provider
 from capx.integrations.vision.sam3 import init_sam3, init_sam3_point_prompt
 from capx.integrations.motion.pyroki import init_pyroki
 
@@ -69,8 +70,14 @@ class FrankaLiberoApiReduced(ApiBase):
         self.cfg = None
         self._debug_output_dir: pathlib.Path | None = None
         self._sam3_point_debug_counter = 0
+        self._contact_point_debug_counter = 0
         self._execution_trace: list[dict[str, Any]] = []
         self._point_coordinate_mode = "native"
+        self._perception_provider: PerceptionProvider = build_perception_provider(
+            observation_fn=self.get_observation,
+            sam3_point_prompt_fn=self.sam3_point_prompt_fn,
+            config=None,
+        )
 
         # JIT warmup: trigger JAX compilation with a dummy IK call
         try:
@@ -85,6 +92,7 @@ class FrankaLiberoApiReduced(ApiBase):
     def functions(self) -> dict[str, Any]:
         fns = {}
         fns["get_observation"] = self.get_observation
+        fns["ground_point"] = self.ground_point
         fns["segment_sam3_point_prompt"] = self.segment_sam3_point_prompt
         fns["plan_grasp"] = self.plan_grasp
         fns["solve_ik"] = self.solve_ik
@@ -100,6 +108,19 @@ class FrankaLiberoApiReduced(ApiBase):
         # fns["plan_with_grasped_object"] = self.plan_with_grasped_object
         # fns["execute_joint_trajectory"] = self.execute_joint_trajectory
         return fns
+
+    def configure_perception(self, config: dict[str, Any] | None) -> None:
+        """Configure the internal visual/oracle perception provider.
+
+        This is a runner hook, not a function exposed to generated code.  The
+        provider determines *how* semantic queries are grounded for the public
+        ``ground_point`` API.
+        """
+        self._perception_provider = build_perception_provider(
+            observation_fn=self.get_observation,
+            sam3_point_prompt_fn=self.sam3_point_prompt_fn,
+            config=config,
+        )
 
     def set_point_coordinate_mode(self, mode: str) -> None:
         """Configure the hidden coordinate adapter for SAM3 point prompts."""
@@ -142,7 +163,7 @@ class FrankaLiberoApiReduced(ApiBase):
                 - ["robot0_eye_in_hand"]["intrinsics"]: Wrist camera intrinsic matrix as a numpy array of shape (3, 3), dtype float64.
                 - ["robot0_eye_in_hand"]["pose_mat"]: Wrist camera extrinsic matrix as a numpy array of shape (4, 4), dtype float64.
                 - ["robot_cartesian_pos"]: Current end-effector (panda_hand) pose in the robot/world frame as a numpy array of shape (8,), dtype float64. The first 3 elements are the robot's end-effector XYZ, the next 4 elements are the quaternion wxyz, and the last element is the gripper position normalized, 0 (closed) to 1 (open).
-                - ["robot_joint_pos"]: Current joint positions as a numpy array of shape (7,), dtype float64. The last element is the gripper position normalized, 0 (closed) to 1 (open).
+                - ["robot_joint_pos"]: Current Franka arm joint positions as a numpy array of shape (7,), dtype float64.
         """
         obs = self._env.get_observation()
         obs[self.camera_name]["images"]["depth"] = obs[self.camera_name]["images"]["depth"].squeeze(-1)
@@ -156,6 +177,7 @@ class FrankaLiberoApiReduced(ApiBase):
         """
         self._debug_output_dir = pathlib.Path(output_dir) if output_dir else None
         self._sam3_point_debug_counter = 0
+        self._contact_point_debug_counter = 0
 
     # The following trace methods are runner hooks, not functions exposed to
     # the coding agent. They only report facts about public API calls.
@@ -182,7 +204,7 @@ class FrankaLiberoApiReduced(ApiBase):
         point_coords: tuple[float, float],
         results: list[dict[str, Any]],
     ) -> None:
-        """Save overlays for every SAM3 point-prompt result when diagnostics are enabled."""
+        """Save every SAM3 point-prompt candidate for diagnostics."""
         if self._debug_output_dir is None:
             return
 
@@ -201,54 +223,112 @@ class FrankaLiberoApiReduced(ApiBase):
             "call_index": call_idx,
             "point_coords": [float(point_coords[0]), float(point_coords[1])],
             "image_shape": list(rgb_array.shape),
+            "candidate_count": len(results),
             "candidates": [],
         }
-        palette = np.array(
-            [[255, 70, 70], [60, 200, 90], [70, 130, 255], [255, 190, 50], [205, 80, 220]],
-            dtype=np.float32,
-        )
 
-        combined = rgb_array.astype(np.float32).copy()
-        valid_masks: list[tuple[int, np.ndarray, float]] = []
-        for candidate_idx, result in enumerate(results):
-            mask = np.asarray(result.get("mask", []), dtype=bool)
-            score = float(result.get("score", 0.0))
+        for candidate_idx, candidate in enumerate(results):
+            mask = np.asarray(candidate.get("mask", []), dtype=bool)
+            score = float(candidate.get("score", 0.0))
+            candidate_info: dict[str, Any] = {
+                "index": candidate_idx,
+                "score": score,
+                "area_pixels": int(mask.sum()),
+            }
             if mask.shape != rgb_array.shape[:2]:
-                metadata["candidates"].append(
-                    {"index": candidate_idx, "score": score, "valid": False, "mask_shape": list(mask.shape)}
+                logger.warning(
+                    "Skipping SAM3 visualization for invalid candidate %s mask shape %s",
+                    candidate_idx,
+                    mask.shape,
                 )
+                candidate_info["visualized"] = False
+                metadata["candidates"].append(candidate_info)
                 continue
 
-            area = int(mask.sum())
-            metadata["candidates"].append(
-                {"index": candidate_idx, "score": score, "valid": True, "area_pixels": area}
-            )
-            valid_masks.append((candidate_idx, mask, score))
-            color = palette[candidate_idx % len(palette)]
-            combined[mask] = 0.58 * combined[mask] + 0.42 * color
-
             candidate_image = rgb_array.astype(np.float32).copy()
-            candidate_image[mask] = 0.52 * candidate_image[mask] + 0.48 * color
+            candidate_image[mask] = (
+                0.52 * candidate_image[mask] + 0.48 * np.array([255, 70, 70])
+            )
             candidate_pil = Image.fromarray(candidate_image.astype(np.uint8))
             candidate_draw = ImageDraw.Draw(candidate_pil)
             candidate_draw.ellipse(
-                (point_x - 6, point_y - 6, point_x + 6, point_y + 6),
-                outline=(255, 255, 255), width=2,
+                (point_x - 7, point_y - 7, point_x + 7, point_y + 7),
+                outline=(255, 255, 255),
+                width=2,
             )
-            candidate_draw.text((8, 8), f"candidate {candidate_idx}, score={score:.3f}, area={area}", fill=(255, 255, 255))
-            candidate_pil.save(debug_dir / f"sam3_point_{call_idx:03d}_candidate_{candidate_idx:02d}.png")
+            candidate_draw.line(
+                (point_x - 10, point_y, point_x + 10, point_y),
+                fill=(255, 255, 255),
+                width=1,
+            )
+            candidate_draw.line(
+                (point_x, point_y - 10, point_x, point_y + 10),
+                fill=(255, 255, 255),
+                width=1,
+            )
+            candidate_draw.text(
+                (8, 8),
+                f"candidate {candidate_idx}: score={score:.3f}, "
+                f"area={candidate_info['area_pixels']}, point=({point_x}, {point_y})",
+                fill=(255, 255, 255),
+            )
+            image_name = f"sam3_point_{call_idx:03d}_candidate_{candidate_idx:02d}.png"
+            candidate_pil.save(debug_dir / image_name)
+            candidate_info["visualized"] = True
+            candidate_info["image"] = image_name
+            metadata["candidates"].append(candidate_info)
 
-        combined_pil = Image.fromarray(combined.astype(np.uint8))
-        combined_draw = ImageDraw.Draw(combined_pil)
-        combined_draw.ellipse(
-            (point_x - 7, point_y - 7, point_x + 7, point_y + 7),
-            outline=(255, 255, 255), width=2,
-        )
-        combined_draw.line((point_x - 10, point_y, point_x + 10, point_y), fill=(255, 255, 255), width=1)
-        combined_draw.line((point_x, point_y - 10, point_x, point_y + 10), fill=(255, 255, 255), width=1)
-        combined_draw.text((8, 8), f"SAM3 point ({point_x}, {point_y}), {len(valid_masks)} valid candidates", fill=(255, 255, 255))
-        combined_pil.save(debug_dir / f"sam3_point_{call_idx:03d}_all_candidates.png")
         (debug_dir / f"sam3_point_{call_idx:03d}.json").write_text(json.dumps(metadata, indent=2))
+
+    def _save_contact_point_debug(
+        self,
+        rgb: np.ndarray,
+        query: str,
+        requested_pixel_xy: tuple[float, float],
+        depth_pixel_xy: tuple[int, int],
+        depth_m: float,
+        point_robot_base_m: np.ndarray,
+    ) -> None:
+        """Save one image and compact metadata record for a selected contact point."""
+        if self._debug_output_dir is None:
+            return
+
+        rgb_array = np.asarray(rgb, dtype=np.uint8)
+        if rgb_array.ndim != 3 or rgb_array.shape[2] < 3:
+            logger.warning("Skipping contact-point visualization for invalid RGB shape %s", rgb_array.shape)
+            return
+
+        debug_dir = self._debug_output_dir / "contact_points"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        call_idx = self._contact_point_debug_counter
+        self._contact_point_debug_counter += 1
+        request_x, request_y = (int(round(requested_pixel_xy[0])), int(round(requested_pixel_xy[1])))
+        depth_x, depth_y = (int(depth_pixel_xy[0]), int(depth_pixel_xy[1]))
+
+        image = Image.fromarray(rgb_array.copy())
+        draw = ImageDraw.Draw(image)
+        draw.ellipse(
+            (request_x - 7, request_y - 7, request_x + 7, request_y + 7),
+            outline=(255, 210, 0), width=3,
+        )
+        draw.line((request_x - 10, request_y, request_x + 10, request_y), fill=(255, 210, 0), width=1)
+        draw.line((request_x, request_y - 10, request_x, request_y + 10), fill=(255, 210, 0), width=1)
+        draw.rectangle((depth_x - 4, depth_y - 4, depth_x + 4, depth_y + 4), outline=(60, 220, 255), width=2)
+        draw.text(
+            (8, 8),
+            f"contact point: {query}; depth={depth_m:.3f} m",
+            fill=(255, 255, 255),
+        )
+        image.save(debug_dir / f"contact_point_{call_idx:03d}.png")
+        metadata = {
+            "call_index": call_idx,
+            "query": query,
+            "requested_pixel_xy": [float(requested_pixel_xy[0]), float(requested_pixel_xy[1])],
+            "depth_pixel_xy": [depth_x, depth_y],
+            "depth_m": float(depth_m),
+            "point_robot_base_m": [float(value) for value in point_robot_base_m],
+        }
+        (debug_dir / f"contact_point_{call_idx:03d}.json").write_text(json.dumps(metadata, indent=2))
 
 
     def segment_sam3_point_prompt(
@@ -256,15 +336,15 @@ class FrankaLiberoApiReduced(ApiBase):
         rgb: np.ndarray,
         point_coords: tuple[float, float],
     ) -> list[dict[str, Any]]:
-        """Run SAM3 segmentation on an RGB image, optionally conditioned on an image coordinate point prompt.
+        """Run SAM3 segmentation on an RGB image conditioned on a 2D point prompt.
 
         Args:
             rgb:
                 RGB image array of shape (H, W, 3), dtype uint8.
             point_coords:
-                `(x, y)` coordinates in the convention specified by the task
-                prompt. Pass them directly; do not perform coordinate conversion
-                in generated code.
+                `(x, y)` pixel coordinates of the point prompt.
+                The `pixel_xy` returned by `ground_point(query)` can be used
+                directly.
 
         Returns:
             masks:
@@ -291,7 +371,7 @@ class FrankaLiberoApiReduced(ApiBase):
             ]
             self._trace_api(
                 "segment_sam3_point_prompt",
-                "perception",
+                "segmentation",
                 "ok",
                 point_input=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
                 point_coordinate_mode=self._point_coordinate_mode,
@@ -303,10 +383,135 @@ class FrankaLiberoApiReduced(ApiBase):
         except Exception as exc:
             self._trace_api(
                 "segment_sam3_point_prompt",
-                "perception",
+                "segmentation",
                 "error",
                 point_input=[round(float(point_coords[0]), 2), round(float(point_coords[1]), 2)],
                 point_coordinate_mode=self._point_coordinate_mode,
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            raise
+
+    def ground_point(self, query: str) -> dict[str, Any]:
+        """Ground a semantic query to a 2D point in the current agentview image.
+
+        Args:
+            query:
+                Concise description of the target, preferably using the task
+                wording. Add a visual qualifier only when needed to disambiguate.
+
+        Returns:
+            result:
+                A dictionary containing the grounding result.
+                The dictionary contains the following keys:
+                - ["pixel_xy"]: Grounded point in native agentview image pixel
+                  coordinates `(x, y)`, where `(0, 0)` is the top-left corner
+                  and `(W - 1, H - 1)` is the bottom-right corner. A numpy array
+                  of shape (2,), dtype float64.
+                - ["grounding_confidence"]: Grounding confidence as a float,
+                  or None if unavailable.
+        """
+        try:
+            grounded = self._perception_provider.ground(
+                query, intent="object", camera=self.camera_name
+            )
+            trace = self._perception_provider.get_last_trace()
+            self._trace_api("ground_point", "grounding", "ok", **trace)
+            return {
+                "pixel_xy": np.asarray(grounded.pixel_xy, dtype=np.float64),
+                "grounding_confidence": grounded.grounding_confidence,
+            }
+        except Exception as exc:
+            trace = self._perception_provider.get_last_trace()
+            self._trace_api(
+                "ground_point",
+                "grounding",
+                "error",
+                **{**trace, "query": query, "camera": self.camera_name},
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            raise
+
+    def segment_object(self, query: str) -> dict[str, Any]:
+        """Segment an object specified by a semantic query in the current agentview image.
+        The returned mask can be used for grasp planning with plan_grasp().
+
+        Args:
+            query:
+                Concise description of the target object, preferably using the task
+                wording. Add a visual qualifier only when needed to disambiguate.
+
+        Returns:
+            result:
+                A dictionary containing the segmentation result.
+                The dictionary contains the following keys:
+                - ["mask"]: Boolean object mask as a numpy array of shape (H, W), dtype bool.
+                - ["pixel_xy"]: Grounded point in native image coordinates as a numpy array of shape (2,), dtype float64.
+                - ["grounding_confidence"]: Grounding confidence as a float, or None if unavailable.
+                - ["segmentation_score"]: Score of the selected segmentation mask as a float.
+        """
+        try:
+            result = self._perception_provider.segment_object(query, self.camera_name)
+            trace = self._perception_provider.get_last_trace()
+            debug = self._perception_provider.get_last_debug_payload()
+            if debug.get("kind") == "segmentation":
+                self._save_sam3_point_debug(debug["rgb"], debug["point_xy"], debug["results"])
+            self._trace_api("segment_object", "perception", "ok", **trace)
+            return result
+        except Exception as exc:
+            trace = self._perception_provider.get_last_trace()
+            self._trace_api(
+                "segment_object",
+                "perception",
+                "error",
+                **{**trace, "query": query, "camera": self.camera_name},
+                error_type=type(exc).__name__,
+                error=str(exc),
+            )
+            raise
+
+    def locate_contact_point(self, query: str) -> dict[str, Any]:
+        """Locate an interactive component specified by a semantic query in the current
+        agentview image. Returns a metric contact point for motion planning.
+
+        Args:
+            query:
+                Concise description of the target component, preferably using the
+                task wording. Add a visual qualifier only when needed to disambiguate.
+
+        Returns:
+            result:
+                A dictionary containing the contact point information.
+                The dictionary contains the following keys:
+                - ["point_robot_base_m"]: Contact point in the robot-base frame as a numpy array of shape (3,), dtype float64.
+                - ["pixel_xy"]: Grounded point in native image coordinates as a numpy array of shape (2,), dtype float64.
+                - ["depth_pixel_xy"]: Pixel used to read the contact-point depth as a numpy array of shape (2,), dtype int64.
+                - ["depth_m"]: Depth at depth_pixel_xy in metres as a float.
+                - ["grounding_confidence"]: Grounding confidence as a float, or None if unavailable.
+        """
+        try:
+            result = self._perception_provider.locate_contact_point(query, self.camera_name)
+            trace = self._perception_provider.get_last_trace()
+            debug = self._perception_provider.get_last_debug_payload()
+            if debug.get("kind") == "contact_point":
+                self._save_contact_point_debug(
+                    debug["rgb"],
+                    query,
+                    debug["requested_pixel_xy"],
+                    debug["depth_pixel_xy"],
+                    debug["depth_m"],
+                    result["point_robot_base_m"],
+                )
+            self._trace_api("locate_contact_point", "perception", "ok", **trace)
+            return result
+        except Exception as exc:
+            trace = self._perception_provider.get_last_trace()
+            self._trace_api(
+                "locate_contact_point",
+                "perception",
+                "error",
+                **{**trace, "query": query, "camera": self.camera_name},
                 error_type=type(exc).__name__,
                 error=str(exc),
             )
@@ -378,9 +583,9 @@ class FrankaLiberoApiReduced(ApiBase):
         """Plan grasp candidates using Contact-GraspNet for a single instance.
 
         This is a thin wrapper around the Contact-GraspNet planner. It does not
-        apply any camera/world transforms or TCP offsets: the caller is
-        responsible for transforming the resulting grasp poses into the desired
-        frame and applying TCP offsets if necessary.
+        apply any camera/world transforms, but already includes the internal TCP
+        offset: the caller is responsible for transforming the resulting grasp
+        poses into the desired frame.
 
         Args:
             depth:
@@ -407,22 +612,22 @@ class FrankaLiberoApiReduced(ApiBase):
                 Confidence score for each candidate grasp.
 
         Example:
+            >>> import numpy as np
             >>> cam = obs["agentview"]
-            >>> rgb = cam["images"]["rgb"]
-            >>> depth = cam["images"]["depth"][:, :, 0]
-            >>> sam3_results = sam3_seg_fn(rgb, text_prompt="red mug")
-            >>> best = max(sam3_results, key=lambda d: d["score"])
-            >>> mask = best["mask"]
-            >>> K = cam["intrinsics"]
-            >>> grasp_sample_tf, grasp_scores = plan_grasp(
-            ...     depth=depth,
-            ...     intrinsics=K,
-            ...     segmentation=mask,
+            >>> grounded = ground_point("red mug")
+            >>> masks = segment_sam3_point_prompt(
+            ...     cam["images"]["rgb"], tuple(grounded["pixel_xy"])
+            ... )
+            >>> chosen_mask = max(masks, key=lambda candidate: candidate["score"])["mask"]
+            >>> segmentation = chosen_mask.astype(np.int32)
+            >>> grasps_cam, grasp_scores = plan_grasp(
+            ...     depth=cam["images"]["depth"],
+            ...     intrinsics=cam["intrinsics"],
+            ...     segmentation=segmentation,
             ... )
             >>> best_idx = grasp_scores.argmax()
-            >>> best_T = grasp_poses[best_idx]  # (4, 4)
-            >>> camera_extrinsics = cam["pose_mat"]
-            >>> grasp_sample_world_frame = camera_extrinsics @ best_T
+            >>> T_camera_grasp = grasps_cam[best_idx]  # (4, 4)
+            >>> T_world_grasp = cam["pose_mat"] @ T_camera_grasp
         """
         if depth.ndim == 3 and depth.shape[-1] == 1:
             depth = depth[:, :, 0]

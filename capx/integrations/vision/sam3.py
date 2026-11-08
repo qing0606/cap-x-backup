@@ -214,3 +214,48 @@ def init_sam3_point_prompt(
         return results
 
     return point_prompt_fn
+
+
+def init_sam3_box_prompt(
+    device: str = "cuda",
+) -> Any:
+    """Initialize the SAM3 client for native-pixel box-prompt segmentation.
+
+    The returned callable accepts an image and ``[x1, y1, x2, y2]`` in that
+    image's native pixel coordinate system. It returns the same mask / box /
+    score records as text-prompt segmentation. ``device`` is retained for API
+    symmetry; inference runs in the SAM3 service process.
+    """
+
+    def box_prompt_fn(
+        image: np.ndarray | Image.Image,
+        box_xyxy: Sequence[float],
+    ) -> list[dict[str, Any]]:
+        if len(box_xyxy) != 4:
+            raise ValueError(f"box_xyxy must contain four values, got {box_xyxy!r}")
+
+        encoded_image = _encode_image(image)
+        payload = {
+            "image_base64": encoded_image,
+            "box_xyxy": [float(value) for value in box_xyxy],
+        }
+        try:
+            resp = post_with_retries(f"{SERVICE_URL}/segment_box", payload)
+        except RuntimeError as e:
+            raise RuntimeError(f"Failed to communicate with SAM3 service at {SERVICE_URL}: {e}")
+
+        results = []
+        for item in resp.get("results", []):
+            mask_shape = tuple(item["shape"])
+            mask = _decode_mask(item["mask_base64"], mask_shape, dtype=np.uint8).astype(bool)
+            results.append(
+                {
+                    "mask": mask,
+                    "box": item["box"],
+                    "score": float(item["score"]),
+                    "label": item.get("label", "box_prompt"),
+                }
+            )
+        return results
+
+    return box_prompt_fn

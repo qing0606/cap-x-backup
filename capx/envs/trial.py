@@ -251,6 +251,7 @@ def _compact_api_trace_for_model(trace: list[dict[str, Any]]) -> dict[str, Any]:
         stage = str(event.get("stage", "unknown"))
 
         if status == "ok" and api not in {
+            "ground_point",
             "segment_sam3_point_prompt",
             "plan_grasp",
         }:
@@ -264,7 +265,15 @@ def _compact_api_trace_for_model(trace: list[dict[str, Any]]) -> dict[str, Any]:
             "status": status,
         }
 
-        if api == "segment_sam3_point_prompt":
+        if api == "ground_point":
+            compact.update(
+                {
+                    "query": event.get("query"),
+                    "point_pixel": event.get("pixel_xy"),
+                    "grounding_confidence": event.get("grounding_confidence"),
+                }
+            )
+        elif api == "segment_sam3_point_prompt":
             compact.update(
                 {
                     "point_input": event.get("point_input"),
@@ -1307,7 +1316,11 @@ def _run_single_trial(
                 frame_end,
             )
 
+        # ``env.step()`` returns a fresh observation whose prompt still contains
+        # the LIBERO goal placeholder. Re-apply the task language before this
+        # observation is used to build a multi-turn feedback request.
         obs = obs_next
+        _patch_libero_goal(env, obs)
 
         # Multi-turn decision
         if multi_turn_prompt:
