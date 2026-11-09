@@ -159,30 +159,22 @@ done
 # ----------------------------------------------------------------------------
 # 2.5 批量采集 LIBERO SFT 数据：GPT-6.1 Sol 作为教师模型
 # 前提：1.2 的 ChatAnywhere 代理（8111）与 1.3 的本地 Qwen3-VL（8000）均在运行。
-# 默认遍历 sft_v0 的全部 10 个任务；每任务从 seed 0 开始采集 2 条独立轨迹。
-# 每条轨迹最多生成 5 次代码（首轮加最多四次 REGENERATE）。
+# 默认运行 batch 1 的 10 个任务；下例以连续 seed 0、1 各采集一条轨迹。
+# 若要均匀指定初始状态，可将 --seed / --seeds-per-task 替换为
+# --seeds 0,10,20,30,40。
 # 每次重跑自动追加新的 run，不会覆盖；输出为
 # outputs/sft_collections/libero_v0/<suite>/task_<id>/seed_<seed>/run_<id>/。
 # ----------------------------------------------------------------------------
 bash scripts/collect_libero_sft.sh \
     --model gpt-6.1-sol \
     --server-url http://127.0.0.1:8111/chat/completions \
-    --seed 0 \
-    --seeds-per-task 2 \
-    --max-model-generations 5 \
+    --batch 1 \
+    --seeds 10,20,30 \
+    --max-model-generations 3 \
     --cuda-visible-devices 3 \
     --run-label gpt61_sft_v0 \
     --max-tokens 8192 \
     --reasoning-effort medium
-
-# 只采集部分简单任务的试运行示例：
-# bash scripts/collect_libero_sft.sh \
-#     --model gpt-6.1-sol \
-#     --server-url http://127.0.0.1:8111/chat/completions \
-#     --tasks spatial_0,object_0,goal_1 \
-#     --seed 0 --seeds-per-task 2 \
-#     --cuda-visible-devices 3 \
-#     --run-label gpt61_sft_smoke
 
 # ============================================================================
 # 4. 快速检查输出

@@ -5,6 +5,7 @@ _base_: ../base.yaml
 sft_collection:
   root_dir: ./outputs/sft_collections/libero_v0
 
-# Initial SFT collection prioritizes obtaining a successful teacher program:
-# initial generation plus up to four feedback-driven replacement programs.
-max_model_generations: 5
+# Initial SFT collection uses the initial generation plus up to two
+# feedback-driven replacement programs. Prefer more independent trials over
+# increasingly speculative late regenerations.
+max_model_generations: 3

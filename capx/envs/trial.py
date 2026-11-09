@@ -1528,9 +1528,10 @@ def _run_single_trial(
 
         # Multi-turn decision
         if multi_turn_prompt:
-            if "terminated episode" in info_step["stderr"]:
-                truncated = True
-                break
+            # A program can exhaust the simulator episode budget before it
+            # finishes.  This is feedback about this attempt, not a reason to
+            # abandon the trajectory: when REGENERATE is selected below,
+            # reset_before_regeneration restores the same initial state.
             if num_model_generations >= max_model_generations:
                 print(
                     "Reached max_model_generations="

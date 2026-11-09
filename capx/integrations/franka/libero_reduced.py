@@ -811,7 +811,11 @@ class FrankaLiberoApiReduced(ApiBase):
 
     def move_to_joints(self, joints: np.ndarray) -> None:
         """Move the robot to a given joint configuration in a blocking manner.
-        Interpolation is slightly rudimentary so it is recommended to keep pre-grasp cartesian offsets smaller e.g. 0.075m.
+
+        Each call already performs interpolation. Use a small number of
+        task-level waypoints and avoid dense Cartesian/IK interpolation loops.
+        For grasping, consider a pre-grasp pose before the final approach.
+        Keep pre-grasp Cartesian offsets small, e.g. 0.075 m.
 
         Args:
             joints:

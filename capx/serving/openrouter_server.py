@@ -34,7 +34,10 @@ class ChatCompletionRequest(BaseModel):
     model: str = "openrouter/google/gemini-2.5-pro-preview"
     messages: list[Message]
     temperature: float | None = 0.2
-    max_tokens: int | None = 256
+    # Leave this unset unless the caller explicitly provides it.  Reasoning
+    # models such as gpt-6.1-sol require max_completion_tokens and reject a
+    # simultaneous max_tokens field.
+    max_tokens: int | None = None
     stream: bool = False
     top_p: float | None = None
     reasoning_effort: str | None = None
