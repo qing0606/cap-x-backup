@@ -7,8 +7,11 @@ cd /home/fankeqing/projects/cap-x
 nvidia-smi
 tmux new -s visual
 tmux attach -t visual
+tmux attach -t local-4b
 tmux attach -t qwen3-8
 tmux attach -t gpt
+tmux attach -t run
+tmux attach -t run2
 
 # ============================================================================
 # 1. 模型服务端
@@ -35,7 +38,22 @@ uv run --no-sync --active capx/serving/openrouter_server.py \
     --base-url "https://api.chatanywhere.tech/v1" \
     --host 127.0.0.1 --port 8111
 
-# 1.3 本地 Qwen3-VL-8B：visual 感知服务或本地 CaP 模型（端口 8000）
+# 1.3 Qwen3.6-Plus：Moark 本地代理（端口 8112）
+# 密钥存放在项目外的私有文件 /home/fankeqing/.config/cap-x/moark.env：
+#   MOARK_API_KEY=...
+# 首次配置时请手动创建该文件，并执行：
+#   chmod 600 /home/fankeqing/.config/cap-x/moark.env
+cd /home/fankeqing/projects/cap-x
+source .venv-libero/bin/activate
+source /home/fankeqing/.config/cap-x/moark.env
+export NO_PROXY="127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+uv run --no-sync --active capx/serving/openrouter_server.py \
+    --api-key "$MOARK_API_KEY" \
+    --base-url "https://api.moark.com/v1" \
+    --host 127.0.0.1 --port 8112
+
+# 1.4 本地 Qwen3-VL-8B：visual 感知服务或本地 CaP 模型（端口 8000）
 # 推荐：GPU 0 用于该模型，GPU 3 用于 LIBERO / SAM3 / GraspNet。
 cd /home/fankeqing/projects/cap-x
 source .venv-qwen3vl/bin/activate
@@ -52,7 +70,7 @@ CUDA_VISIBLE_DEVICES=2 vllm serve \
     --max-num-seqs 1 \
     --limit-mm-per-prompt '{"image": 4}'
 
-# 1.4 本地 Qwen3-VL-4B：（端口 8001）
+# 1.5 本地 Qwen3-VL-4B：（端口 8001）
 cd /home/fankeqing/projects/cap-x
 source .venv-qwen3vl/bin/activate
 export NO_PROXY="127.0.0.1,localhost"
@@ -68,7 +86,7 @@ CUDA_VISIBLE_DEVICES=0 vllm serve \
     --max-num-seqs 1 \
     --limit-mm-per-prompt '{"image": 4}'
 
-# 1.5 可选：单独启动 SAM3 服务（端口 8114）
+# 1.6 可选：单独启动 SAM3 服务（端口 8114）
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/serving/launch_sam3_server.py \
@@ -110,7 +128,7 @@ done
 
 # ----------------------------------------------------------------------------
 # 2.2 GPT-6.1 Sol 规划 + 本地 Qwen3-VL-8B visual 感知
-# 前提：1.2 的 ChatAnywhere 代理（8111）与 1.3 的本地 Qwen3-VL（8000）均在运行。
+# 前提：1.2 的 ChatAnywhere 代理（8111）与 1.4 的本地 Qwen3-VL（8000）均在运行。
 # GPT-6.1 Sol 会接收 agentview/wrist 图与完整多轮反馈。
 # ----------------------------------------------------------------------------
 CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
@@ -121,6 +139,20 @@ CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
     --max-tokens 8192 \
     --total-trials 1 --seed 0 --max-model-generations 2 \
     --output-dir ./outputs/smoke_spatial --debug True
+
+# ----------------------------------------------------------------------------
+# 2.2b Qwen3.6-Plus：Moark 代理规划 + 本地 Qwen3-VL-8B visual 感知
+# 前提：1.3 的 Moark 代理（8112）与 1.4 的本地 Qwen3-VL（8000）均在运行。
+# 模型名使用 Moark 提供的原始标识；该模型会接收 agentview/wrist 图像。
+# ----------------------------------------------------------------------------
+CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
+    --config-path env_configs/libero/pilot_qwen/spatial_0.yaml \
+    --model Qwen3.6-Plus \
+    --server-url http://127.0.0.1:8112/chat/completions \
+    --temperature 0.6 \
+    --max-tokens 8192 \
+    --total-trials 1 --seed 0 --max-model-generations 2 \
+    --output-dir ./outputs/qwen36plus_smoke_spatial --debug True
 
 
 # ----------------------------------------------------------------------------
@@ -168,25 +200,65 @@ done
 bash scripts/collect_libero_sft.sh \
     --model gpt-6.1-sol \
     --server-url http://127.0.0.1:8111/chat/completions \
-    --batch 1 \
-    --seeds 10,20,30 \
+    --batch 3 \
+    --seeds 0,1,10,20,30 \
     --max-model-generations 3 \
     --cuda-visible-devices 3 \
     --run-label gpt61_sft_v0 \
     --max-tokens 8192 \
     --reasoning-effort medium
 
-# ============================================================================
-# 4. 快速检查输出
-# 查看某轮代码、结构化 Trace、视频与感知调试图：
-#   outputs/<model>/<task>/trial_XX/turn_YY/
-# 重点文件：
-#   executed_code.py                实际执行的完整程序
-#   execution.json                  reward、任务状态、API Trace、错误信息
-#   video_execution.mp4             agentview 执行视频
-#   video_execution_wrist.mp4       wrist 执行视频
-#   sam3_segments/*_candidate_*.png SAM3 每个候选的本地诊断图
-# SFT 批量采集目录：
-#   outputs/sft_collections/libero_v0/<suite>/task_<id>/seed_<seed>/run_<id>/
-#   metadata.json                   本次任务、seed、教师模型与运行配置
-#   turn_XX/sft_record.json         单轮 SFT 标签与输入/输出产物索引
+# ----------------------------------------------------------------------------
+# 3. LIBERO 冻结验证 / 测试
+# 验证集用于比较 Base、SFT 和 RL checkpoint；默认按 YAML 中冻结的 task / seed
+# 运行。结果集中保存于 outputs/evaluations/libero_v0/run_<id>/，不会写入 SFT
+# collection 目录。artifact-mode: none（日常快速）、failure（保留失败证据）、
+# full（正式 Baseline / 论文分析）。评估 seed 固定在 YAML 中，不支持命令行覆盖。
+# ----------------------------------------------------------------------------
+bash scripts/evaluate_libero.sh \
+    --model gpt-6.1-sol \
+    --server-url http://127.0.0.1:8111/chat/completions \
+    --splits seen_val,unseen_val \
+    --artifact-mode failure \
+    --cuda-visible-devices 3 \
+    --run-label gpt61_val \
+    --max-tokens 8192 \
+    --reasoning-effort medium \
+    --max-model-generations 3
+
+# 最终测试：只在模型、checkpoint、prompt 与训练设置冻结后运行。
+bash scripts/evaluate_libero.sh \
+    --model gpt-6.1-sol \
+    --server-url http://127.0.0.1:8111/chat/completions \
+    --splits seen_test,unseen_test \
+    --max-seeds-per-task 5 \
+    --artifact-mode full \
+    --cuda-visible-devices 3 \
+    --run-label gpt61_test \
+    --max-tokens 8192 \
+    --reasoning-effort medium \
+    --max-model-generations 3
+
+bash scripts/evaluate_libero.sh \
+    --model qwen3-vl-8b-local \
+    --server-url http://127.0.0.1:8000/v1/chat/completions \
+    --splits seen_test,unseen_test \
+    --max-seeds-per-task 5 \
+    --artifact-mode none \
+    --cuda-visible-devices 3 \
+    --run-label qwen8b_test \
+    --max-tokens 8192 \
+    --reasoning-effort medium \
+    --max-model-generations 3
+
+bash scripts/evaluate_libero.sh \
+    --model qwen3-vl-4b-local \
+    --server-url http://127.0.0.1:8001/v1/chat/completions \
+    --splits seen_test,unseen_test \
+    --max-seeds-per-task 5 \
+    --artifact-mode none \
+    --cuda-visible-devices 3 \
+    --run-label qwen4b_test \
+    --max-tokens 8192 \
+    --reasoning-effort medium \
+    --max-model-generations 3

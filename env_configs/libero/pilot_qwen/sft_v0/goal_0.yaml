@@ -4,5 +4,9 @@ _base_: base.yaml
 env:
   cfg:
     low_level:
-      suite_name: libero_spatial
-      task_id: 5
+      suite_name: libero_goal
+      task_id: 0
+
+sft_collection:
+  batch: 4
+

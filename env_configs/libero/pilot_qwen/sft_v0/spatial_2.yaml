@@ -6,3 +6,6 @@ env:
     low_level:
       suite_name: libero_spatial
       task_id: 2
+
+sft_collection:
+  batch: 2

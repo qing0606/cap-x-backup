@@ -153,6 +153,8 @@ def _trial_video_dir(
     reward: float,
 ) -> str:
     """Return the stable output directory path used by one trial's artifacts."""
+    if not config.get("output_dir"):
+        return ""
     return str(_trial_artifact_dir(config, trial))
 
 
@@ -1307,6 +1309,7 @@ def _run_single_trial(
     all_responses: list[dict[str, Any]] = []
     stderr_history: list[str] = []
     attempt_history: list[dict[str, Any]] = []
+    executed_programs: list[dict[str, Any]] = []
     num_regenerations = 0
     num_finishes = 0
     # Includes the initial response. A value of 3 means: initial code plus at
@@ -1378,8 +1381,9 @@ def _run_single_trial(
         os.makedirs(initial_turn_dir, exist_ok=True)
     if config["use_oracle_code"]:
         raw_code = env.oracle_code
-        with open(os.path.join(initial_turn_dir, "oracle_code.py"), "w") as f:
-            f.write(raw_code)
+        if config.get("output_dir"):
+            with open(os.path.join(initial_turn_dir, "oracle_code.py"), "w") as f:
+                f.write(raw_code)
         reasoning = None
         ensemble_data = None
     else:
@@ -1401,6 +1405,8 @@ def _run_single_trial(
             "num_regenerations": num_regenerations,
             "num_finishes": num_finishes,
             "num_code_blocks": 0,
+            "executed_programs": executed_programs,
+            "num_model_generations": num_model_generations,
             "ensemble_data": ensemble_data,
             "multiturn_ensemble_data": multiturn_ensemble_data,
         })
@@ -1408,14 +1414,18 @@ def _run_single_trial(
     # Parse initial code into blocks
     initial_blocks = _extract_code(raw_code)
     code_blocks.extend(initial_blocks)
-    initial_image_paths = [
-        path
-        for path in (
-            "turn_00/input_initial_agentview.png",
-            "turn_00/input_initial_wrist.png",
-        )
-        if os.path.isfile(os.path.join(trial_dir, path))
-    ]
+    initial_image_paths = (
+        [
+            path
+            for path in (
+                "turn_00/input_initial_agentview.png",
+                "turn_00/input_initial_wrist.png",
+            )
+            if os.path.isfile(os.path.join(trial_dir, path))
+        ]
+        if trial_dir
+        else []
+    )
     initial_sft_context = {
         **sft_shared,
         "generation": 0,
@@ -1450,12 +1460,13 @@ def _run_single_trial(
         config, trial, 0, "initial", initial_blocks, turn_index=0, raw_response=raw_code
     )
 
-    with open(os.path.join(initial_turn_dir, "responses_initial.json"), "w") as f:
-        json.dump(all_responses, f)
+    if config.get("output_dir"):
+        with open(os.path.join(initial_turn_dir, "responses_initial.json"), "w") as f:
+            json.dump(all_responses, f)
 
-    if args.debug:
-        with open(os.path.join(initial_turn_dir, "model_code_initial_debug.py"), "w") as f:
-            f.write("\n".join(initial_blocks))
+        if args.debug:
+            with open(os.path.join(initial_turn_dir, "model_code_initial_debug.py"), "w") as f:
+                f.write("\n".join(initial_blocks))
 
     # --- 4. Execute code blocks (with optional multi-turn) ---
     info_step = {"sandbox_rc": -1, "stdout": "", "stderr": ""}
@@ -1484,6 +1495,20 @@ def _run_single_trial(
 
         obs_next, reward, terminated, truncated, info_step = env.step(code)
 
+        # Keep only compact execution facts in memory.  This lets evaluation
+        # report first-attempt, final-attempt, and any-attempt outcomes without
+        # requiring per-turn artifacts to be written to disk.
+        executed_programs.append(
+            {
+                "turn_index": turn_index,
+                "sandbox_rc": int(info_step.get("sandbox_rc", 1)),
+                "task_completed": bool(info_step.get("task_completed", False)),
+                "reward": float(reward),
+                "terminated": bool(terminated),
+                "truncated": bool(truncated),
+            }
+        )
+
         # Record frame index after step
         frame_end = env.get_video_frame_count() if recording_frames else 0
         turn_frame_ranges.append((frame_start, frame_end))
@@ -1494,6 +1519,8 @@ def _run_single_trial(
                 "reward": reward,
                 "terminated": terminated,
                 "truncated": truncated,
+                "executed_programs": executed_programs,
+                "num_model_generations": num_model_generations,
             })
 
         _save_turn_execution_record(
@@ -1525,6 +1552,12 @@ def _run_single_trial(
         # observation is used to build a multi-turn feedback request.
         obs = obs_next
         _patch_libero_goal(env, obs)
+
+        # A completed LIBERO task is the terminal success condition for this
+        # episode.  Do not solicit a feedback response that could regenerate a
+        # program after the goal has already been reached.
+        if info_step.get("task_completed", False):
+            break
 
         # Multi-turn decision
         if multi_turn_prompt:
@@ -1596,14 +1629,18 @@ def _run_single_trial(
                 del code_blocks[code_block_idx:]
                 del code_block_metadata[code_block_idx:]
                 code_blocks.extend(new_blocks)
-                feedback_image_paths = [
-                    path
-                    for path in (
-                        f"turn_{turn_index:02d}/feedback_current_agentview.png",
-                        f"turn_{turn_index:02d}/feedback_current_wrist.png",
-                    )
-                    if os.path.isfile(os.path.join(trial_dir, path))
-                ]
+                feedback_image_paths = (
+                    [
+                        path
+                        for path in (
+                            f"turn_{turn_index:02d}/feedback_current_agentview.png",
+                            f"turn_{turn_index:02d}/feedback_current_wrist.png",
+                        )
+                        if os.path.isfile(os.path.join(trial_dir, path))
+                    ]
+                    if trial_dir
+                    else []
+                )
                 regenerated_sft_context = {
                     **sft_shared,
                     "generation": num_regenerations + 1,
@@ -1683,6 +1720,8 @@ def _run_single_trial(
         sandbox_rc_override = 0
     if sandbox_rc_override is not None:
         info_step["sandbox_rc"] = sandbox_rc_override
+        if executed_programs:
+            executed_programs[-1]["sandbox_rc"] = sandbox_rc_override
 
     stderr = "\n\n".join(stderr_history) if stderr_history else info_step["stderr"]
     log_lines = _build_log_lines(
@@ -1755,6 +1794,8 @@ def _run_single_trial(
         num_regenerations=num_regenerations,
         num_finishes=num_finishes,
         num_code_blocks=num_code_blocks,
+        executed_programs=executed_programs,
+        num_model_generations=num_model_generations,
     )
 
 

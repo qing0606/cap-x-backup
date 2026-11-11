@@ -10,7 +10,7 @@ import logging
 import multiprocessing
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -64,10 +64,17 @@ class TrialSummary:
     num_regenerations: int = 0
     num_finishes: int = 0
     num_code_blocks: int = 0
+    # Compact per-program outcomes used by the result-only LIBERO evaluator.
+    # They remain in memory unless an evaluator explicitly writes its JSONL.
+    executed_programs: list[dict[str, Any]] = field(default_factory=list)
+    num_model_generations: int = 0
 
 
 def _trial_artifact_dir(config: dict[str, Any], trial: int) -> Path:
     """Return the artifact directory for one trial (or one SFT seed)."""
+    episode_artifact_dir = config.get("episode_artifact_dir")
+    if episode_artifact_dir:
+        return Path(episode_artifact_dir)
     output_dir = Path(config["output_dir"])
     if config.get("sft_collection", False):
         return output_dir / f"seed_{trial:04d}" / config["sft_run_dir_name"]

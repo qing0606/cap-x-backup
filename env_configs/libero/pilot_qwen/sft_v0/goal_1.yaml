@@ -6,3 +6,6 @@ env:
     low_level:
       suite_name: libero_goal
       task_id: 1
+
+sft_collection:
+  batch: 3

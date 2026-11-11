@@ -434,4 +434,6 @@ def _build_timeout_summary(
         num_regenerations=num_regenerations,
         num_finishes=num_finishes,
         num_code_blocks=num_code_blocks,
+        executed_programs=pa.get("executed_programs", []),
+        num_model_generations=pa.get("num_model_generations", 0),
     )

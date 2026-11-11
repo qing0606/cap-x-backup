@@ -44,6 +44,9 @@ VLM_MODELS = [
     "deepseek/deepseek-r1-0528",
     "deepseek/deepseek-r1",
     "qwen/qwen3.5-122b-a10b",
+    # Served through the local Moark OpenAI-compatible proxy.  Keep the
+    # provider's model identifier unchanged so the proxy can forward it.
+    "Qwen3.6-Plus",
     # QwenCloud's Qwen3.8 Max accepts image_url content through its
     # OpenAI-compatible endpoint, so allow CaP-X visual feedback for it.
     "qwen3.8-max",
@@ -289,7 +292,16 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
 
     end_time = time.time()
     print(f"Time taken to query model: {end_time - start_time:.2f} seconds")
-    response.raise_for_status()
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as exc:
+        # Include the proxy/upstream error body.  Without it an HTTP 400 only
+        # reports "Bad Request", which is not enough to distinguish an
+        # unsupported parameter from an invalid model name or quota error.
+        raise RuntimeError(
+            "Model request failed with "
+            f"HTTP {response.status_code}: {response.text}"
+        ) from exc
     body = response.json()
     out = {}
     if args.debug:

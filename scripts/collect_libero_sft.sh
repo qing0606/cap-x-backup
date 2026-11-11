@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Collect CaP-X LIBERO SFT trajectories across one or more task YAMLs.
-# Each launcher invocation creates an independent, non-overwriting SFT run.
+# The normal path shares API services across the batch and one environment per task.
 
 set -uo pipefail
 
@@ -24,14 +24,17 @@ Collection options:
                                 Cannot be combined with --seed or --seeds-per-task.
   --run-label LABEL              Readable prefix for each unique run directory. Default: sft_v0.
   --output-root DIR              Override the SFT collection root directory.
-  --cuda-visible-devices DEVICES Set CUDA_VISIBLE_DEVICES for every task launch.
+  --cuda-visible-devices DEVICES Set CUDA_VISIBLE_DEVICES for the shared batch runner.
   --max-tokens COUNT             Default: 8192.
   --max-model-generations COUNT  Override the YAML multi-turn generation limit.
                                 SFT-v0 defaults to 3.
   --reasoning-effort LEVEL       Default: medium.
   --temperature VALUE            Default: 1.0.
   --debug                        Pass --debug True to CaP-X.
-  --fail-fast                    Stop at the first task-launch failure.
+  --continue-on-launch-error     Continue after a launcher/model-service failure.
+                                By default, stop immediately to avoid collecting
+                                further invalid runs after an API error.
+  --fail-fast                    Deprecated compatibility alias; this is the default.
   -h, --help                     Show this help.
 
 Arguments after `--` are forwarded unchanged to every capx/envs/launch.py call.
@@ -65,7 +68,10 @@ max_model_generations=""
 reasoning_effort="medium"
 temperature=1.0
 debug=false
-fail_fast=false
+# A non-zero launcher exit means an infrastructure/model-service failure, not
+# an ordinary unsuccessful LIBERO trajectory.  Stop by default so a persistent
+# error (for example HTTP 400) cannot consume the remaining batch.
+fail_fast=true
 forward_args=()
 
 while (($#)); do
@@ -85,6 +91,7 @@ while (($#)); do
     --reasoning-effort) reasoning_effort="$2"; shift 2 ;;
     --temperature) temperature="$2"; shift 2 ;;
     --debug) debug=true; shift ;;
+    --continue-on-launch-error) fail_fast=false; shift ;;
     --fail-fast) fail_fast=true; shift ;;
     --)
       shift
@@ -172,6 +179,37 @@ if ((${#configs[@]} == 0)); then
   exit 2
 fi
 
+# A seed must never be used for both SFT and evaluation of the same task.
+# Only Seen Val/Test tasks can also appear in the SFT configuration directory.
+eval_config_root="${repo_dir}/env_configs/libero/pilot_qwen/eval_v0"
+for config_path in "${configs[@]}"; do
+  task_name="$(basename "${config_path%.yaml}")"
+  for eval_split in seen_val seen_test; do
+    eval_config="${eval_config_root}/${eval_split}/${task_name}.yaml"
+    [[ -f "$eval_config" ]] || continue
+    reserved_seed_csv="$(sed -n 's/^  fixed_seeds: \[\(.*\)\]$/\1/p' "$eval_config")"
+    reserved_seed_csv="${reserved_seed_csv// /}"
+    if [[ -z "$reserved_seed_csv" ]]; then
+      echo "Could not read evaluation seeds from ${eval_config}" >&2
+      exit 2
+    fi
+    for launch_seed in "${launch_seeds[@]}"; do
+      for ((seed_offset = 0; seed_offset < trials_per_launch; seed_offset++)); do
+        effective_seed=$((launch_seed + seed_offset))
+        if ((effective_seed < 0 || effective_seed > 49)); then
+          echo "LIBERO seed must be in 0--49; got ${effective_seed}." >&2
+          exit 2
+        fi
+        if [[ ",${reserved_seed_csv}," == *",${effective_seed},"* ]]; then
+          echo "SFT seed ${effective_seed} for ${task_name} is reserved by ${eval_split}." >&2
+          echo "Choose a different seed so the same task state is not used for training and evaluation." >&2
+          exit 2
+        fi
+      done
+    done
+  done
+done
+
 if [[ -n "$output_root" ]]; then
   if [[ "$output_root" = /* ]]; then
     collection_root="$output_root"
@@ -183,6 +221,12 @@ else
 fi
 batch_marker="$(mktemp)"
 trap 'rm -f "$batch_marker"' EXIT
+handle_interrupt() {
+  echo
+  echo "SFT collection interrupted; stopping without launching further tasks." >&2
+  exit 130
+}
+trap handle_interrupt INT TERM
 
 if [[ -n "$task_names" ]]; then
   echo "Collecting ${#configs[@]} explicitly selected task(s); ${seed_description}."
@@ -192,46 +236,80 @@ fi
 echo "Teacher: ${model} @ ${server_url}"
 
 failed_configs=()
-for config_path in "${configs[@]}"; do
-  task_name="$(basename "${config_path%.yaml}")"
-  echo
-  echo "===== SFT task: ${task_name} ====="
-  for launch_seed in "${launch_seeds[@]}"; do
-    echo "----- seed: ${launch_seed} -----"
-    launch_cmd=(
-      uv run --no-sync --active capx/envs/launch.py
-      --config-path "$config_path"
-      --model "$model"
-      --server-url "$server_url"
-      --temperature "$temperature"
-      --reasoning-effort "$reasoning_effort"
-      --max-tokens "$max_tokens"
-      --seed "$launch_seed"
-      --total-trials "$trials_per_launch"
-      --sft-run-label "$run_label"
-    )
-    if [[ -n "$max_model_generations" ]]; then
-      launch_cmd+=(--max-model-generations "$max_model_generations")
-    fi
-    if [[ -n "$output_root" ]]; then
-      launch_cmd+=(--output-dir "$output_root")
-    fi
-    if [[ "$debug" == true ]]; then
-      launch_cmd+=(--debug True)
-    fi
-    launch_cmd+=("${forward_args[@]}")
-
-    if [[ -n "$cuda_devices" ]]; then
-      if ! (cd "$repo_dir" && CUDA_VISIBLE_DEVICES="$cuda_devices" "${launch_cmd[@]}"); then
+if ((${#forward_args[@]})) || [[ "$fail_fast" == false ]]; then
+  echo "Using the compatibility launcher path for forwarded arguments or --continue-on-launch-error." >&2
+  for config_path in "${configs[@]}"; do
+    task_name="$(basename "${config_path%.yaml}")"
+    for launch_seed in "${launch_seeds[@]}"; do
+      launch_cmd=(
+        uv run --no-sync --active capx/envs/launch.py
+        --config-path "$config_path"
+        --model "$model"
+        --server-url "$server_url"
+        --temperature "$temperature"
+        --reasoning-effort "$reasoning_effort"
+        --max-tokens "$max_tokens"
+        --seed "$launch_seed"
+        --total-trials "$trials_per_launch"
+        --sft-run-label "$run_label"
+      )
+      if [[ -n "$max_model_generations" ]]; then
+        launch_cmd+=(--max-model-generations "$max_model_generations")
+      fi
+      if [[ -n "$output_root" ]]; then
+        launch_cmd+=(--output-dir "$output_root")
+      fi
+      if [[ "$debug" == true ]]; then
+        launch_cmd+=(--debug True)
+      fi
+      launch_cmd+=("${forward_args[@]}")
+      if [[ -n "$cuda_devices" ]]; then
+        if ! (cd "$repo_dir" && CUDA_VISIBLE_DEVICES="$cuda_devices" "${launch_cmd[@]}"); then
+          failed_configs+=("${task_name}:seed_${launch_seed}")
+          [[ "$fail_fast" == true ]] && break 2
+        fi
+      elif ! (cd "$repo_dir" && "${launch_cmd[@]}"); then
         failed_configs+=("${task_name}:seed_${launch_seed}")
         [[ "$fail_fast" == true ]] && break 2
       fi
-    elif ! (cd "$repo_dir" && "${launch_cmd[@]}"); then
-      failed_configs+=("${task_name}:seed_${launch_seed}")
-      [[ "$fail_fast" == true ]] && break 2
-    fi
+    done
   done
-done
+else
+  collection_seeds=()
+  for launch_seed in "${launch_seeds[@]}"; do
+    for ((seed_offset = 0; seed_offset < trials_per_launch; seed_offset++)); do
+      collection_seeds+=("$((launch_seed + seed_offset))")
+    done
+  done
+  seed_csv="$(IFS=,; echo "${collection_seeds[*]}")"
+  collector_cmd=(
+    uv run --no-sync --active python scripts/collect_libero_sft_batch.py
+    --model "$model"
+    --server-url "$server_url"
+    --output-root "$collection_root"
+    --run-label "$run_label"
+    --seeds "$seed_csv"
+    --temperature "$temperature"
+    --reasoning-effort "$reasoning_effort"
+    --max-tokens "$max_tokens"
+  )
+  for config_path in "${configs[@]}"; do
+    collector_cmd+=(--config-path "$config_path")
+  done
+  if [[ -n "$max_model_generations" ]]; then
+    collector_cmd+=(--max-model-generations "$max_model_generations")
+  fi
+  if [[ "$debug" == true ]]; then
+    collector_cmd+=(--debug)
+  fi
+if [[ -n "$cuda_devices" ]]; then
+    if ! (cd "$repo_dir" && CUDA_VISIBLE_DEVICES="$cuda_devices" "${collector_cmd[@]}"); then
+      failed_configs+=("shared_batch")
+    fi
+  elif ! (cd "$repo_dir" && "${collector_cmd[@]}"); then
+    failed_configs+=("shared_batch")
+  fi
+fi
 
 uv run --no-sync --active python - "$collection_root" "$batch_marker" <<'PY'
 import json

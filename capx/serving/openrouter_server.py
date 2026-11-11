@@ -33,7 +33,10 @@ class Message(BaseModel):
 class ChatCompletionRequest(BaseModel):
     model: str = "openrouter/google/gemini-2.5-pro-preview"
     messages: list[Message]
-    temperature: float | None = 0.2
+    # Keep this unset when the caller does not provide it.  Some reasoning
+    # models (including gpt-6.1-sol through ChatAnywhere) reject every
+    # explicit temperature except their fixed default of 1.
+    temperature: float | None = None
     # Leave this unset unless the caller explicitly provides it.  Reasoning
     # models such as gpt-6.1-sol require max_completion_tokens and reject a
     # simultaneous max_tokens field.
@@ -144,7 +147,13 @@ def create_app(api_key: str, base_url: str, async_client: bool = True) -> FastAP
                 )
 
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                # Preserve upstream client errors (for example an unsupported
+                # request parameter) so CaP-X does not treat them as
+                # transient 5xx failures and retry them indefinitely.
+                status_code = getattr(e, "status_code", 500)
+                if not isinstance(status_code, int) or not 400 <= status_code < 600:
+                    status_code = 500
+                raise HTTPException(status_code=status_code, detail=str(e))
 
     else:
 
@@ -175,7 +184,10 @@ def create_app(api_key: str, base_url: str, async_client: bool = True) -> FastAP
                 )
 
             except Exception as e:
-                raise HTTPException(status_code=500, detail=str(e))
+                status_code = getattr(e, "status_code", 500)
+                if not isinstance(status_code, int) or not 400 <= status_code < 600:
+                    status_code = 500
+                raise HTTPException(status_code=status_code, detail=str(e))
 
     @app.get("/health")
     async def health():
