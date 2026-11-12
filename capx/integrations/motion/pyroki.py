@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import os
 from typing import Any
 
 import numpy as np
 import requests
 from scipy.spatial.transform import Rotation as SciRotation
 
+from capx.utils.api_ports import api_service_url
 from capx.utils.serve_utils import post_with_retries
 
-DEFAULT_URL = "http://127.0.0.1:8116"
+DEFAULT_URL = os.environ.get("PYROKI_SERVICE_URL", api_service_url(8116))
 
 
 def init_pyroki(

@@ -47,6 +47,7 @@ VLM_MODELS = [
     # Served through the local Moark OpenAI-compatible proxy.  Keep the
     # provider's model identifier unchanged so the proxy can forward it.
     "Qwen3.6-Plus",
+    "Qwen3.8-Omni-Flash",
     # QwenCloud's Qwen3.8 Max accepts image_url content through its
     # OpenAI-compatible endpoint, so allow CaP-X visual feedback for it.
     "qwen3.8-max",
@@ -281,7 +282,10 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
         server_url, headers=headers, data=json.dumps(payload), timeout=request_timeout
     )
     retry = 1
-    while response.status_code in [404, 500, 502, 503, 504]:
+    # A 404 almost always means an invalid endpoint or model identifier, so
+    # retrying it only stalls a collection run.  Retry transient server-side
+    # failures only; 4xx responses are surfaced to the caller immediately.
+    while response.status_code in [500, 502, 503, 504]:
         sleep_time = 240 + random.uniform(-90, 90)
         print(f"Retry {retry}. Model query failed with status code {response.status_code}. Error: {response.text}. Retrying in {sleep_time} seconds...")
         time.sleep(sleep_time)

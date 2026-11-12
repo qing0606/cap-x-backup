@@ -32,6 +32,7 @@ from capx.utils.launch_utils import (
     _save_trial_artifacts,
     run_server_proc,
 )
+from capx.utils.api_ports import api_service_port, api_port_offset
 from capx.utils.parallel_eval import run_parallel_with_setup
 
 # ---------------------------------------------------------------------------
@@ -61,16 +62,27 @@ def _start_api_servers(
     ports_to_wait: list[tuple[str, int]] = []
     if api_servers is not None:
         for api_server in api_servers:
-            port = api_server.get("port")
-            host = api_server.get("host", "127.0.0.1")
+            # Only the three shared Franka/LIBERO service ports are shifted.
+            # Other environments retain their configured ports unchanged.
+            launch_server = dict(api_server)
+            configured_port = launch_server.get("port")
+            if configured_port in {8114, 8115, 8116}:
+                launch_server["port"] = api_service_port(int(configured_port))
+            port = launch_server.get("port")
+            host = launch_server.get("host", "127.0.0.1")
+            if configured_port in {8114, 8115, 8116} and api_port_offset() != 0:
+                print(
+                    "CAPX_API_PORT_OFFSET="
+                    f"{api_port_offset()}: {configured_port} -> {port}"
+                )
             if port is not None:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                     if s.connect_ex((host, int(port))) == 0:
                         print(f"API server on {host}:{port} already running, skipping")
                         continue
-            proc = run_server_proc(api_server)
+            proc = run_server_proc(launch_server)
             procs.append(proc)
-            print(f"API server {api_server} started")
+            print(f"API server {launch_server} started")
             if port is not None:
                 ports_to_wait.append((host, int(port)))
 

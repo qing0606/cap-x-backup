@@ -12,8 +12,10 @@ import numpy as np
 import requests
 import viser.transforms as vtf
 
+from capx.utils.api_ports import api_service_url
+
 # Service Configuration
-SERVICE_URL = os.environ.get("GRASPNET_SERVICE_URL", "http://127.0.0.1:8115")
+SERVICE_URL = os.environ.get("GRASPNET_SERVICE_URL", api_service_url(8115))
 LOCAL_SERVICE_TIMEOUT_SECONDS = 120.0
 
 
