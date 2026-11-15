@@ -115,7 +115,7 @@ export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="$NO_PROXY"
 export CAPX_MODEL_REQUEST_TIMEOUT_SECONDS=1000
 # 仅当共享机器的 8114/8115/8116 被其他服务占用时取消下一行注释：
-# export CAPX_API_PORT_OFFSET=10
+export CAPX_API_PORT_OFFSET=10
 
 # ----------------------------------------------------------------------------
 # 2.1 推荐主实验：Qwen 3.8 Max 规划 + 本地 Qwen3-VL-8B visual 感知
@@ -212,7 +212,7 @@ done
 bash scripts/collect_libero_sft.sh \
     --model gpt-6.1-sol \
     --server-url http://127.0.0.1:8011/chat/completions \
-    --batch 3 \
+    --batch 4 \
     --seeds 0,1,10,20,30 \
     --max-model-generations 3 \
     --cuda-visible-devices 3 \
@@ -221,9 +221,20 @@ bash scripts/collect_libero_sft.sh \
     --reasoning-effort medium
 
 bash scripts/collect_libero_sft.sh \
+    --model gpt-6.1-sol \
+    --server-url http://127.0.0.1:8011/chat/completions \
+    --tasks object_9,libero_90_13,spatial_0,spatial_1 \
+    --seeds 0,1,10,20,30 \
+    --max-model-generations 3 \
+    --cuda-visible-devices 1 \
+    --run-label gpt61_sft_v0 \
+    --max-tokens 8192 \
+    --reasoning-effort medium
+
+bash scripts/collect_libero_sft.sh \
       --model Qwen3.6-Plus \
       --server-url http://127.0.0.1:8012/chat/completions \
-      --batch 1 \
+      --batch 4 \
       --seeds 0,1,10,20,30 \
       --max-model-generations 3 \
       --cuda-visible-devices 3 \
@@ -257,6 +268,7 @@ cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 python scripts/summarize_sft_collection.py
 python scripts/summarize_sft_collection.py  --teacher-model Qwen3.6-Plus
+
 
 # ----------------------------------------------------------------------------
 # 3. LIBERO 冻结验证 / 测试
@@ -317,5 +329,5 @@ bash scripts/evaluate_libero.sh \
 # codex会话失败
 SESSION=~/.codex/sessions/2026/11/06/rollout-2026-11-06T18-23-37-01a1b062-a4c3-7fd1-a922-f806c5678071.jsonl
 lsof "$SESSION"
-ps -p 485489 -o pid,ppid,user,tty,stat,cmd
-kill 485489
+ps -p 2156762 -o pid,ppid,user,tty,stat,cmd
+kill 2156762

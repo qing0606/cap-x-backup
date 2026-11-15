@@ -16,7 +16,8 @@ Required:
 Collection options:
   --tasks NAMES                  Comma-separated YAML stems. Overrides --batch.
                                 Example: spatial_0,object_2,goal_1
-  --batch NUMBER                 SFT collection batch to run when --tasks is omitted.
+  --batch NUMBERS                Comma-separated SFT batch number(s) to run when
+                                --tasks is omitted. Example: 2,3
                                 Default: 1 (the ten simplest libero_object tasks).
   --seed START                   First LIBERO seed for consecutive collection. Default: 0.
   --seeds-per-task COUNT         Consecutive seeds per task. Default: 1.
@@ -76,6 +77,15 @@ forward_args=()
 
 while (($#)); do
   case "$1" in
+    --model|--server-url|--tasks|--batch|--seed|--seeds-per-task|--seeds|--run-label|--output-root|--cuda-visible-devices|--max-tokens|--max-model-generations|--reasoning-effort|--temperature)
+      if (($# < 2)); then
+        echo "Missing value for $1" >&2
+        usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+  case "$1" in
     --model) model="$2"; shift 2 ;;
     --server-url) server_url="$2"; shift 2 ;;
     --tasks) task_names="$2"; shift 2 ;;
@@ -112,10 +122,28 @@ if [[ -z "$model" || -z "$server_url" ]]; then
   usage >&2
   exit 2
 fi
-if ! [[ "$seed" =~ ^[0-9]+$ && "$seeds_per_task" =~ ^[1-9][0-9]*$ && "$batch" =~ ^[1-9][0-9]*$ ]]; then
-  echo "--seed must be non-negative; --batch and --seeds-per-task must be positive integers." >&2
+if ! [[ "$seed" =~ ^[0-9]+$ && "$seeds_per_task" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--seed must be non-negative and --seeds-per-task must be a positive integer." >&2
   exit 2
 fi
+IFS=',' read -r -a selected_batches <<< "$batch"
+if ((${#selected_batches[@]} == 0)); then
+  echo "--batch must contain at least one positive integer." >&2
+  exit 2
+fi
+declare -A seen_batches=()
+for selected_batch in "${selected_batches[@]}"; do
+  if ! [[ "$selected_batch" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Invalid batch in --batch: ${selected_batch}" >&2
+    exit 2
+  fi
+  if [[ -n "${seen_batches[$selected_batch]+x}" ]]; then
+    echo "Duplicate batch in --batch: ${selected_batch}" >&2
+    exit 2
+  fi
+  seen_batches["$selected_batch"]=1
+done
+batch_description="$(IFS=,; echo "${selected_batches[*]}")"
 if [[ -n "$seed_values" && ( "$seed_was_set" == true || "$seeds_per_task_was_set" == true ) ]]; then
   echo "--seeds cannot be combined with --seed or --seeds-per-task." >&2
   exit 2
@@ -167,15 +195,18 @@ else
   shopt -s nullglob
   for config_path in "${config_dir}"/*.yaml; do
     [[ "$(basename "$config_path")" == "base.yaml" ]] && continue
-    if grep -qx "  batch: ${batch}" "$config_path"; then
-      configs+=("$config_path")
-    fi
+    for selected_batch in "${selected_batches[@]}"; do
+      if grep -qx "  batch: ${selected_batch}" "$config_path"; then
+        configs+=("$config_path")
+        break
+      fi
+    done
   done
   shopt -u nullglob
 fi
 
 if ((${#configs[@]} == 0)); then
-  echo "No SFT task configs found for batch ${batch} in ${config_dir}" >&2
+  echo "No SFT task configs found for batch(es) ${batch_description} in ${config_dir}" >&2
   exit 2
 fi
 
@@ -231,7 +262,7 @@ trap handle_interrupt INT TERM
 if [[ -n "$task_names" ]]; then
   echo "Collecting ${#configs[@]} explicitly selected task(s); ${seed_description}."
 else
-  echo "Collecting batch ${batch}: ${#configs[@]} task(s); ${seed_description}."
+  echo "Collecting batch(es) ${batch_description}: ${#configs[@]} task(s); ${seed_description}."
 fi
 echo "Teacher: ${model} @ ${server_url}"
 
