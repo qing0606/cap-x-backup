@@ -78,15 +78,26 @@ class Qwen3VLCaPCollator:
             raise ValueError(f"Unsupported image count for {row['sample_key']}: {len(images)}")
         return messages, images
 
+    def _render_chat_template(
+        self, messages: list[dict[str, Any]], *, add_generation_prompt: bool
+    ) -> str:
+        """Render the model-native template for one saved CaP-X request.
+
+        Subclasses may override this narrow hook when a model family requires
+        an explicit template option.  Keeping message construction and image
+        order in the base collator prevents model-specific training entrypoints
+        from reconstructing CaP-X history differently.
+        """
+
+        return self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=add_generation_prompt
+        )
+
     def _one(self, row: dict[str, Any]) -> dict[str, torch.Tensor]:
         messages, images = self._messages_and_images(row)
-        prompt_text = self.processor.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
+        prompt_text = self._render_chat_template(messages, add_generation_prompt=True)
         complete_messages = [*messages, {"role": "assistant", "content": row["answer"]}]
-        complete_text = self.processor.apply_chat_template(
-            complete_messages, tokenize=False, add_generation_prompt=False
-        )
+        complete_text = self._render_chat_template(complete_messages, add_generation_prompt=False)
         prompt = self.processor(text=[prompt_text], images=[images], return_tensors="pt")
         complete = self.processor(text=[complete_text], images=[images], return_tensors="pt")
         prompt_ids = prompt["input_ids"][0]
@@ -107,17 +118,23 @@ class Qwen3VLCaPCollator:
         labels[: prompt_ids.numel()] = -100
         if not torch.any(labels != -100):
             raise ValueError(f"No assistant labels for {row['sample_key']}")
-        return {
+        example = {
             "input_ids": input_ids,
             "attention_mask": torch.ones_like(input_ids),
             "labels": labels,
             "pixel_values": complete["pixel_values"],
             "image_grid_thw": complete["image_grid_thw"],
         }
+        # Qwen3.5 supplies this sequence alongside input_ids to distinguish
+        # text and multimodal placeholders for M-RoPE.  Older Qwen3-VL
+        # Processors do not expose it, so retain it only when present.
+        if "mm_token_type_ids" in complete:
+            example["mm_token_type_ids"] = complete["mm_token_type_ids"][0]
+        return example
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
         examples = [self._one(feature) for feature in features]
-        return {
+        batch = {
             "input_ids": pad_sequence(
                 [example["input_ids"] for example in examples],
                 batch_first=True,
@@ -138,3 +155,11 @@ class Qwen3VLCaPCollator:
             "pixel_values": torch.cat([example["pixel_values"] for example in examples], dim=0),
             "image_grid_thw": torch.cat([example["image_grid_thw"] for example in examples], dim=0),
         }
+        mm_token_type_ids = [example.get("mm_token_type_ids") for example in examples]
+        if any(value is not None for value in mm_token_type_ids):
+            if not all(value is not None for value in mm_token_type_ids):
+                raise ValueError("Cannot mix samples with and without mm_token_type_ids in one batch")
+            batch["mm_token_type_ids"] = pad_sequence(
+                mm_token_type_ids, batch_first=True, padding_value=0
+            )
+        return batch

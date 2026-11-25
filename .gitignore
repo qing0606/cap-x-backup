@@ -8,6 +8,7 @@ __pycache__/
 .venv-rl/
 .venv-libero/
 .venv-qwen3vl/
+.venv-qwen35/
 venv/
 env/
 .env

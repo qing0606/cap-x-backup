@@ -1,0 +1,12 @@
+# Development-only seen smoke task. Official language is loaded by LIBERO.
+_base_: ../../base.yaml
+
+env:
+  cfg:
+    low_level:
+      suite_name: libero_object
+      task_id: 9
+
+evaluation:
+  split: seen_smoke
+  fixed_seeds: [4, 9, 14, 19, 24]

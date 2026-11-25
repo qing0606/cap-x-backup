@@ -30,7 +30,9 @@ from capx.envs.runner import (
 )
 from capx.utils.launch_utils import TrialSummary, _load_config
 
-SPLITS = ("seen_val", "unseen_val", "seen_test", "unseen_test")
+# ``seen_smoke`` is a small development-only split for quick local-model
+# checks. It is separate from the frozen validation and test splits.
+SPLITS = ("seen_smoke", "seen_val", "unseen_val", "seen_test", "unseen_test")
 ArtifactMode = Literal["none", "failure", "full"]
 
 

@@ -33,10 +33,13 @@ class Args:
     """Directory for summary JSON/Markdown; defaults to <collection_root>/_summaries."""
 
     teacher_model: str | None = None
-    """Optional exact teacher-model filter, e.g. Qwen3.6-Plus."""
+    """Optional exact teacher-model filter, e.g. Qwen4-Max."""
 
     run_label: str | None = None
     """Optional run-label filter. Matches run_<label>__... directory names."""
+
+    min_task_successes: int = 10
+    """Success threshold n for task-coverage statistics (tasks with >= n successful trajectories)."""
 
 
 @dataclass(frozen=True, order=True)
@@ -157,6 +160,7 @@ def _write_json(path: Path, value: Any) -> None:
 
 def _markdown(summary: dict[str, Any]) -> str:
     totals = summary["totals"]
+    coverage = summary["success_threshold_coverage"]
     lines = [
         "# CaP-X SFT Collection Summary",
         "",
@@ -176,6 +180,14 @@ def _markdown(summary: dict[str, Any]) -> str:
         "",
         "A successful trajectory is counted once even when it contains failed earlier turns. "
         "Usable SFT samples count individual turns with `accepted_for_sft: true`.",
+        "",
+        f"## Task Coverage at ≥ {coverage['min_task_successes']} Successful Trajectories",
+        "",
+        f"- Tasks meeting the threshold: {coverage['qualified_task_count']}",
+        "- Successful trajectories from qualifying tasks: "
+        f"{coverage['qualified_successful_trajectories']}",
+        "- Usable SFT samples from qualifying tasks: "
+        f"{coverage['qualified_usable_sft_samples']}",
         "",
         "## By Batch",
         "",
@@ -247,6 +259,9 @@ def _markdown(summary: dict[str, Any]) -> str:
 
 
 def main(args: Args) -> None:
+    if args.min_task_successes < 1:
+        raise ValueError("--min-task-successes must be at least 1")
+
     root = Path(args.collection_root).expanduser().resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Collection root does not exist: {root}")
@@ -390,6 +405,29 @@ def main(args: Args) -> None:
         {"teacher_model": model, "metrics": metrics}
         for model, metrics in sorted(teacher_metrics.items())
     ]
+    qualifying_tasks = [
+        row
+        for row in task_rows
+        if row["metrics"]["final_successful_trajectories"] >= args.min_task_successes
+    ]
+    coverage = {
+        "min_task_successes": args.min_task_successes,
+        "qualified_task_count": len(qualifying_tasks),
+        "qualified_successful_trajectories": sum(
+            row["metrics"]["final_successful_trajectories"] for row in qualifying_tasks
+        ),
+        "qualified_usable_sft_samples": sum(
+            row["metrics"]["usable_sft_samples"] for row in qualifying_tasks
+        ),
+        "qualified_tasks": [
+            {
+                "suite": row["suite"],
+                "task_id": row["task_id"],
+                "successful_trajectories": row["metrics"]["final_successful_trajectories"],
+            }
+            for row in qualifying_tasks
+        ],
+    }
     summary = {
         "schema_version": "capx_sft_collection_summary_v1",
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -402,6 +440,7 @@ def main(args: Args) -> None:
         "included_run_directories": included_runs,
         "skipped_by_filter": skipped_by_filter,
         "totals": total,
+        "success_threshold_coverage": coverage,
         "batches": batch_rows,
         "tasks": task_rows,
         "teachers": teacher_rows,
@@ -426,6 +465,14 @@ def main(args: Args) -> None:
     print(
         "Feedback-regeneration successes: "
         + _rate(total["feedback_successful_trajectories"], total["trajectory_runs"])
+    )
+    print(
+        f"Tasks with >= {coverage['min_task_successes']} successful trajectories: "
+        f"{coverage['qualified_task_count']}"
+    )
+    print(
+        "Successful trajectories from those tasks: "
+        f"{coverage['qualified_successful_trajectories']}"
     )
     print(f"Wrote {json_path}")
     print(f"Wrote {markdown_path}")

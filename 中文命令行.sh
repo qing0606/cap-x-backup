@@ -10,12 +10,12 @@ nvidia-smi
 tmux new -s visual
 tmux attach -t visual
 tmux attach -t local-4b
+tmux attach -t qwen35
 tmux attach -t qwen3-8
-tmux attach -t qwen3-6
+tmux attach -t qwen4
 tmux attach -t gpt
 tmux attach -t run
-tmux attach -t run2
-
+tmux attach -t rl
 # ============================================================================
 # 1. 模型服务端
 # 1.1 Qwen 3.8 Max：代码规划代理（端口 8010）
@@ -40,7 +40,7 @@ uv run --no-sync --active capx/serving/openrouter_server.py \
     --base-url "https://api.chatanywhere.tech/v1" \
     --host 127.0.0.1 --port 8011
 
-# 1.3 Qwen3.6-Plus：Moark 本地代理（端口 8012）
+# 1.3 Qwen4-Max：Moark 本地代理（端口 8012）
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 source /home/fankeqing/.config/cap-x/moark.env
@@ -51,7 +51,7 @@ uv run --no-sync --active capx/serving/openrouter_server.py \
     --base-url "https://api.moark.com/v1" \
     --host 127.0.0.1 --port 8012
 
-# 1.4 Qwen3.8-Omni-Flash：Moark 本地代理（端口 8013）
+# 1.4 qwen3.8-max：Moark 本地代理（端口 8013）
 # 与 1.3 共用 /home/fankeqing/.config/cap-x/moark.env 中的密钥。
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
@@ -96,13 +96,24 @@ CUDA_VISIBLE_DEVICES=0 vllm serve \
     --max-num-seqs 1 \
     --limit-mm-per-prompt '{"image": 4}'
 
-# 1.7 可选：单独启动 SAM3 服务（端口 8114）
+# 1.7 本地 Qwen3.5-4B LoRA SFT policy（端口 8004）
+# 8000 保留给 Qwen3-VL 感知服务；本模型须使用另一张有足够显存的 GPU。
+# 将 CUDA_VISIBLE_DEVICES=2 替换为实际可用的 policy GPU。
 cd /home/fankeqing/projects/cap-x
-source .venv-libero/bin/activate
-CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/serving/launch_sam3_server.py \
-    --checkpoint-path /home/fankeqing/models/sam3/sam3.pt \
-    --device cuda \
-    --host 127.0.0.1 --port 8114
+source .venv-qwen35/bin/activate
+export NO_PROXY="127.0.0.1,localhost"
+export no_proxy="$NO_PROXY"
+CUDA_VISIBLE_DEVICES=3 python -m vllm.entrypoints.openai.api_server \
+    --model /home/fankeqing/models/Qwen3.5-4B \
+    --served-model-name qwen3.5-4b-local \
+    --enable-lora \
+    --lora-modules qwen3.5-4b-sft-v1=/home/fankeqing/projects/cap-x/outputs/sft_runs/qwen35_4b_lora_v1/final_model \
+    --host 127.0.0.1 --port 8004 \
+    --dtype bfloat16 \
+    --gpu-memory-utilization 0.75 \
+    --max-model-len 16384 \
+    --limit-mm-per-prompt '{"image": 4}'
+
 
 # ============================================================================
 # 2. LIBERO 任务运行
@@ -153,18 +164,18 @@ CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
     --output-dir ./outputs/smoke_spatial --debug True
 
 # ----------------------------------------------------------------------------
-# 2.2b Qwen3.6-Plus：Moark 代理规划 + 本地 Qwen3-VL-8B visual 感知
+# 2.2b Qwen4-Max：Moark 代理规划 + 本地 Qwen3-VL-8B visual 感知
 # 前提：1.3 的 Moark 代理（8012）与 1.4 的本地 Qwen3-VL（8000）均在运行。
 # 模型名使用 Moark 提供的原始标识；该模型会接收 agentview/wrist 图像。
 # ----------------------------------------------------------------------------
 CUDA_VISIBLE_DEVICES=3 uv run --no-sync --active capx/envs/launch.py \
     --config-path env_configs/libero/pilot_qwen/spatial_0.yaml \
-    --model Qwen3.6-Plus \
+    --model Qwen4-Max \
     --server-url http://127.0.0.1:8012/chat/completions \
     --temperature 0.6 \
     --max-tokens 8192 \
     --total-trials 1 --seed 0 --max-model-generations 2 \
-    --output-dir ./outputs/qwen36plus_smoke_spatial --debug True
+    --output-dir ./outputs/qwen4max_smoke_spatial --debug True
 
 
 # ----------------------------------------------------------------------------
@@ -201,6 +212,26 @@ do
 done
 
 # ----------------------------------------------------------------------------
+# 2.4b 本地 Qwen3.5-4B LoRA 的 Seen smoke test（8004 policy；8000 感知）
+# 前提：1.5 的 Qwen3-VL-8B 感知服务与 1.7 的 Qwen3.5-4B LoRA 服务均已启动。
+# 该集合含 10 个已有 >=10 条成功 SFT 轨迹的 seen 任务；下例每任务只跑第一个
+# 固定评估 seed（共 10 条 episode），用于快速检查。删去 --max-seeds-per-task 1
+# 即可运行全部 5 个固定 seed（共 50 条 episode）。
+# 将 --cuda-visible-devices 0 替换为实际可用于 LIBERO/SAM3/GraspNet 的 GPU。
+# ----------------------------------------------------------------------------
+CAPX_API_PORT_OFFSET=20 bash scripts/evaluate_libero.sh \
+    --model qwen3.5-4b-sft-v1 \
+    --server-url http://127.0.0.1:8004/v1/chat/completions \
+    --splits seen_smoke \
+    --max-seeds-per-task 1 \
+    --artifact-mode failure \
+    --cuda-visible-devices 0 \
+    --run-label qwen35_4b_sft_v1_seen_smoke \
+    --max-tokens 8192 \
+    --temperature 0.2 \
+    --max-model-generations 3
+
+# ----------------------------------------------------------------------------
 # 2.5 批量采集 LIBERO SFT 数据：GPT-6.1 Sol 作为教师模型
 # 前提：1.2 的 ChatAnywhere 代理（8011）与 1.3 的本地 Qwen3-VL（8000）均在运行。
 # 默认运行 batch 1 的 10 个任务；下例以连续 seed 0、1 各采集一条轨迹。
@@ -232,43 +263,42 @@ bash scripts/collect_libero_sft.sh \
     --reasoning-effort medium
 
 bash scripts/collect_libero_sft.sh \
-      --model Qwen3.6-Plus \
+      --model Qwen4-Max \
       --server-url http://127.0.0.1:8012/chat/completions \
       --batch 4 \
       --seeds 0,1,10,20,30 \
       --max-model-generations 3 \
       --cuda-visible-devices 3 \
-      --run-label qwen36plus_sft_v0 \
+      --run-label qwen4max_sft_v0 \
       --max-tokens 8192 \
       --temperature 0.6
 
 bash scripts/collect_libero_sft.sh \
-    --model Qwen3.6-Plus \
+    --model Qwen4-Max \
     --server-url http://127.0.0.1:8012/chat/completions \
     --tasks object_2 \
     --seeds 0,1,10,20,30 \
     --max-model-generations 3 \
     --cuda-visible-devices 3 \
-    --run-label qwen36plus_sft_v0 \
+    --run-label qwen4max_sft_v0 \
     --max-tokens 8192 \
     --temperature 0.6
 
 bash scripts/collect_libero_sft.sh \
-    --model Qwen3.8-Omni-Flash \
+    --model qwen3.8-max \
     --server-url http://127.0.0.1:8013/chat/completions \
     --batch 1 \
     --seeds 0,1,10,20,30 \
     --max-model-generations 3 \
-    --cuda-visible-devices 3 \
-    --run-label qwen38omni_flash_sft_v0 \
+    --cuda-visible-devices 0 \
+    --run-label qwen38max_sft_v0 \
     --max-tokens 8192 \
     --temperature 0.6
     
 cd /home/fankeqing/projects/cap-x
 source .venv-libero/bin/activate
 python scripts/summarize_sft_collection.py
-python scripts/summarize_sft_collection.py  --teacher-model Qwen3.6-Plus
-
+python scripts/summarize_sft_collection.py --teacher-model Qwen4-Max
 
 # ----------------------------------------------------------------------------
 # 3. LIBERO 冻结验证 / 测试
@@ -329,5 +359,5 @@ bash scripts/evaluate_libero.sh \
 # codex会话失败
 SESSION=~/.codex/sessions/2026/11/06/rollout-2026-11-06T18-23-37-01a1b062-a4c3-7fd1-a922-f806c5678071.jsonl
 lsof "$SESSION"
-ps -p 2156762 -o pid,ppid,user,tty,stat,cmd
-kill 2156762
+ps -p 2175998 -o pid,ppid,user,tty,stat,cmd
+kill 2175998
