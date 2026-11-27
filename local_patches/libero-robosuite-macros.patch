@@ -1,0 +1,13 @@
+diff --git a/robosuite/macros.py b/robosuite/macros.py
+index 1097b85..2e7ed42 100644
+--- a/robosuite/macros.py
++++ b/robosuite/macros.py
+@@ -40,5 +40,6 @@ SPACEMOUSE_PRODUCT_ID = 50735
+ 
+ # If LOGGING LEVEL is set to None, the logger will be turned off
+ CONSOLE_LOGGING_LEVEL = "WARN"
+-# File logging is written to /tmp/robosuite.log by default
+-FILE_LOGGING_LEVEL = "DEBUG"
++# Disable file logging for the LIBERO-specific installation.  On this shared
++# machine /tmp/robosuite.log is owned by another user and cannot be reopened.
++FILE_LOGGING_LEVEL = None
