@@ -96,20 +96,24 @@ CUDA_VISIBLE_DEVICES=0 vllm serve \
     --max-num-seqs 1 \
     --limit-mm-per-prompt '{"image": 4}'
 
-# 1.7 本地 Qwen3.5-4B LoRA SFT policy（端口 8004）
-# 8000 保留给 Qwen3-VL 感知服务；本模型须使用另一张有足够显存的 GPU。
-# 将 CUDA_VISIBLE_DEVICES=2 替换为实际可用的 policy GPU。
+# 1.7 本地 Qwen3.5-4B：一个 8004 服务同时提供感知与 SFT policy
+# qwen3.5-4b-local = 训练前基础模型，供 ground_point() 语义定位使用。
+# qwen3.5-4b-sft-v1 = 基础模型 + SFT LoRA，供代码决策使用。
+# 先关闭原 8000 的 Qwen3-VL-8B 感知服务，再复用其释放出的 GPU 2。
+# 4B 在一张空闲 3090 上运行即可，不需要 tensor parallel。
+# 启动此服务并使用下方 2.4b 后，不需要启动 8000 的 Qwen3-VL-8B 感知服务。
 cd /home/fankeqing/projects/cap-x
 source .venv-qwen35/bin/activate
 export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="$NO_PROXY"
-CUDA_VISIBLE_DEVICES=3 python -m vllm.entrypoints.openai.api_server \
+CUDA_VISIBLE_DEVICES=2 python -m vllm.entrypoints.openai.api_server \
     --model /home/fankeqing/models/Qwen3.5-4B \
     --served-model-name qwen3.5-4b-local \
     --enable-lora \
     --lora-modules qwen3.5-4b-sft-v1=/home/fankeqing/projects/cap-x/outputs/sft_runs/qwen35_4b_lora_v1/final_model \
     --host 127.0.0.1 --port 8004 \
     --dtype bfloat16 \
+    --reasoning-parser qwen3 \
     --gpu-memory-utilization 0.75 \
     --max-model-len 16384 \
     --limit-mm-per-prompt '{"image": 4}'
@@ -212,8 +216,9 @@ do
 done
 
 # ----------------------------------------------------------------------------
-# 2.4b 本地 Qwen3.5-4B LoRA 的 Seen smoke test（8004 policy；8000 感知）
-# 前提：1.5 的 Qwen3-VL-8B 感知服务与 1.7 的 Qwen3.5-4B LoRA 服务均已启动。
+# 2.4b 本地 Qwen3.5-4B LoRA 的 Seen smoke test（8004 同时承担感知和 policy）
+# 前提：仅需启动 1.7。该 split 的专用 base 配置会将 ground_point() 请求发送至
+# 8004 的 qwen3.5-4b-local；下方 policy 请求 qwen3.5-4b-sft-v1。
 # 该集合含 10 个已有 >=10 条成功 SFT 轨迹的 seen 任务；下例每任务只跑第一个
 # 固定评估 seed（共 10 条 episode），用于快速检查。删去 --max-seeds-per-task 1
 # 即可运行全部 5 个固定 seed（共 50 条 episode）。
@@ -230,6 +235,8 @@ CAPX_API_PORT_OFFSET=20 bash scripts/evaluate_libero.sh \
     --max-tokens 8192 \
     --temperature 0.2 \
     --max-model-generations 3
+
+--model qwen3.5-4b-local \
 
 # ----------------------------------------------------------------------------
 # 2.5 批量采集 LIBERO SFT 数据：GPT-6.1 Sol 作为教师模型
@@ -359,5 +366,5 @@ bash scripts/evaluate_libero.sh \
 # codex会话失败
 SESSION=~/.codex/sessions/2026/11/06/rollout-2026-11-06T18-23-37-01a1b062-a4c3-7fd1-a922-f806c5678071.jsonl
 lsof "$SESSION"
-ps -p 2175998 -o pid,ppid,user,tty,stat,cmd
-kill 2175998
+ps -p 1164915 -o pid,ppid,user,tty,stat,cmd
+kill 2062800

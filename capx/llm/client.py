@@ -87,6 +87,11 @@ OPENROUTER_MODELS = [
 ]
 OPENROUTER_SERVER_URL = "http://localhost:8110/chat/completions"
 
+# Qwen3.5's chat template enables a visible reasoning turn unless this is
+# explicitly disabled per request. CaP-X expects executable code (or a
+# REGENERATE/FINISH decision), not free-form chain-of-thought.
+QWEN35_LOCAL_MODELS = {"qwen3.5-4b-local", "qwen3.5-4b-sft-v1"}
+
 
 def _model_request_timeout_seconds() -> float:
     """Return the HTTP read timeout used for one model request.
@@ -277,6 +282,8 @@ def query_model(args: "LaunchArgs | ModelQueryArgs", prompt: list[dict]) -> str:
             "max_tokens": args.max_tokens,
             "messages": prompt,
         }
+    if args.model in QWEN35_LOCAL_MODELS:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     headers = {"Content-Type": "application/json"}
     if args.api_key:
         headers["Authorization"] = f"Bearer {args.api_key}"

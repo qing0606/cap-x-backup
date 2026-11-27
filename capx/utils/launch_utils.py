@@ -193,7 +193,7 @@ def _load_config(args: LaunchArgs) -> tuple[Any, dict[str, Any], list]:
 
 
 def _extract_code(content: str) -> list[str]:
-    """Extract Python code from Markdown fenced code block.
+    """Extract one executable Python program from a model response.
 
     Args:
         content: Raw model response
@@ -201,16 +201,44 @@ def _extract_code(content: str) -> list[str]:
     Returns:
         Extracted Python code list
     """
+    # Qwen reasoning models can return their thinking and final answer in one
+    # ``content`` field when the server is not configured with a reasoning
+    # parser. The program after the final closing marker is the answer.
+    if "</think>" in content:
+        content = content.rsplit("</think>", maxsplit=1)[-1].lstrip()
+
     fence_start = "```python\n"
     fence_end = "```"
-    start_idx = 0
-    end_idx = len(content) + 1
     if fence_start in content:
-        start_idx = content.find(fence_start) + len(fence_start)
-        content = content[start_idx:]
-    if fence_end in content:
-        end_idx = content.rfind(fence_end)
-        content = content[:end_idx]
+        # A model may emit a draft, discuss it, then emit a revised program.
+        # Keep the last *independent, complete* Python block rather than
+        # slicing from the first opening fence to the final closing fence.
+        # The latter merges prose and several programs into invalid Python.
+        fenced_blocks: list[str] = []
+        search_from = 0
+        while True:
+            start_idx = content.find(fence_start, search_from)
+            if start_idx < 0:
+                break
+            code_start = start_idx + len(fence_start)
+            end_idx = content.find(fence_end, code_start)
+            if end_idx < 0:
+                break
+            fenced_blocks.append(content[code_start:end_idx].strip())
+            search_from = end_idx + len(fence_end)
+
+        if fenced_blocks:
+            # Prefer the final revision, but do not replace a valid earlier
+            # program with a truncated/invalid final block.
+            for candidate in reversed(fenced_blocks):
+                try:
+                    compile(candidate, "<model-response>", "exec")
+                except SyntaxError:
+                    continue
+                content = candidate
+                break
+            else:
+                content = fenced_blocks[-1]
 
     content = content.strip()
     # NOTE: might gen empty code block at the end

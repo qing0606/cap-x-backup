@@ -210,23 +210,28 @@ class VisualPerceptionProvider(PerceptionProvider):
             raise ValueError(f"Expected RGB image with shape (H, W, 3), got {rgb.shape}")
         height, width = rgb.shape[:2]
         prompt = _grounding_prompt(query, width, height, intent)
+        payload: dict[str, Any] = {
+            "model": self._model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_png(rgb)}"}},
+                    ],
+                }
+            ],
+            "temperature": self._temperature,
+            "max_tokens": self._max_tokens,
+            "stream": False,
+        }
+        # Qwen3.5 otherwise emits a reasoning response before the required
+        # JSON object. This provider must receive JSON only.
+        if self._model.startswith("qwen3.5-"):
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         response = requests.post(
             self._server_url,
-            json={
-                "model": self._model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{_encode_png(rgb)}"}},
-                        ],
-                    }
-                ],
-                "temperature": self._temperature,
-                "max_tokens": self._max_tokens,
-                "stream": False,
-            },
+            json=payload,
             timeout=self._timeout,
         )
         response.raise_for_status()

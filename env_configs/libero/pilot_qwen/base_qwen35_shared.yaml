@@ -1,0 +1,46 @@
+# Shared settings for Qwen3.5-4B when one vLLM server provides both roles.
+# Grounding requests use qwen3.5-4b-local (the base model) on port 8004;
+# policy requests independently select qwen3.5-4b-sft-v1 (the LoRA adapter).
+env:
+  _target_: capx.envs.tasks.franka.franka_libero_env.FrankaLiberoCodeEnv
+  cfg:
+    _target_: capx.envs.tasks.base.CodeExecEnvConfig
+    low_level:
+      _target_: capx.envs.simulators.libero.FrankaLiberoEnv
+    privileged: false
+    sam3_point_coordinate_mode: native
+    perception:
+      mode: visual
+      model: qwen3.5-4b-local
+      server_url: http://127.0.0.1:8004/v1/chat/completions
+      temperature: 0.2
+      max_tokens: 256
+      timeout_seconds: 600
+      depth_search_radius: 6
+    apis:
+      - FrankaLiberoApiReduced
+api_servers:
+  - _target_: capx.serving.launch_pyroki_server.main
+    port: 8116
+    host: 127.0.0.1
+    robot: panda_description
+    target_link: panda_hand
+  - _target_: capx.serving.launch_contact_graspnet_server.main
+    port: 8115
+    host: 127.0.0.1
+  - _target_: capx.serving.launch_sam3_server.main
+    device: cuda
+    port: 8114
+    host: 127.0.0.1
+    checkpoint_path: /home/fankeqing/models/sam3/sam3.pt
+record_video: true
+use_visual_feedback: true
+use_wrist_camera: true
+save_multiturn_prompts: true
+max_model_generations: 3
+reset_before_regeneration: true
+structured_environment_feedback: true
+save_aggregate_code_and_video: false
+trials: 1
+seed: 0
+num_workers: 1

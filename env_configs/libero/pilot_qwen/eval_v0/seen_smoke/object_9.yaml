@@ -1,5 +1,5 @@
 # Development-only seen smoke task. Official language is loaded by LIBERO.
-_base_: ../../base.yaml
+_base_: ../../base_qwen35_shared.yaml
 
 env:
   cfg:
